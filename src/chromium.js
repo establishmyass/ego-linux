@@ -13,7 +13,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { cp, mkdir, rename, writeFile } from "node:fs/promises";
@@ -194,6 +193,20 @@ async function tryConnect(url) {
   }
 }
 
+/** Chromium writes DevToolsActivePort just before the endpoint accepts sockets. */
+async function connectWithRetry(url, { attempts = 6, delayMs = 250 } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await CdpConnection.connect(url, { timeoutMs: 4000 });
+    } catch (error) {
+      lastError = error;
+      await new Promise((done) => setTimeout(done, delayMs));
+    }
+  }
+  throw lastError;
+}
+
 function launch(profile, { headless }) {
   const binary = chromiumBinary();
   mkdirSync(profile.chromeDir, { recursive: true });
@@ -218,24 +231,38 @@ function launch(profile, { headless }) {
   return { binary, pid: child.pid, startedAt: Date.now() };
 }
 
-async function waitForWsUrl(profile, { timeoutMs = 25000, notBefore = 0 }) {
+/**
+ * Connect to a browser this process just launched. The launch may reuse a stale
+ * DevToolsActivePort (a previous instance that exited less than a second ago),
+ * so the loop re-reads the file and keeps trying until an endpoint accepts —
+ * a stale URL fails fast with ECONNREFUSED.
+ */
+async function connectToLaunchedBrowser(
+  profile,
+  { timeoutMs = 25000, attemptTimeoutMs = 2000 } = {},
+) {
   const deadline = Date.now() + timeoutMs;
-  const portFile = join(profile.chromeDir, "DevToolsActivePort");
+  let lastError;
   while (Date.now() < deadline) {
     const url = devtoolsWsUrl(profile);
     if (url) {
       try {
-        const stamp = statSync(portFile).mtimeMs;
-        if (stamp >= notBefore - 1000) return url;
-      } catch {
-        // Racing another writer; retry.
+        const connection = await CdpConnection.connect(url, {
+          timeoutMs: attemptTimeoutMs,
+        });
+        return { url, connection };
+      } catch (error) {
+        lastError = error;
       }
     }
     await new Promise((done) => setTimeout(done, 150));
   }
-  throw new Error(
-    `Chromium did not open a DevTools port for profile ${profile.id} within ${timeoutMs}ms`,
-  );
+  const error =
+    lastError ||
+    new Error(
+      `Chromium did not open a DevTools port for profile ${profile.id} within ${timeoutMs}ms`,
+    );
+  throw error;
 }
 
 /**
@@ -246,7 +273,7 @@ async function waitForWsUrl(profile, { timeoutMs = 25000, notBefore = 0 }) {
 export async function ensureBrowser(profileId, options = {}) {
   const profile = resolveProfile(profileId);
   const cached = connections.get(profile.id);
-  if (cached && !cached.public.closed && !cached.internal.connection.closed) {
+  if (cached && !cached.public.closed && !cached.internal.closed) {
     return { ...cached, profile };
   }
   if (cached) connections.delete(profile.id);
@@ -255,18 +282,26 @@ export async function ensureBrowser(profileId, options = {}) {
   let url = devtoolsWsUrl(profile);
   if (url) publicConnection = await tryConnect(url);
   if (!publicConnection) {
+    if (options.launch === false) return null;
     const headless =
       options.headless ?? process.env.EGO_LINUX_HEADLESS === "1";
-    const { binary, pid, startedAt } = launch(profile, { headless });
+    if (!headless && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+      throw new Error(
+        "no display detected: run with EGO_LINUX_HEADLESS=1, or start the " +
+          "browser from a graphical session first",
+      );
+    }
+    const { binary, pid } = launch(profile, { headless });
     try {
-      url = await waitForWsUrl(profile, { notBefore: startedAt });
+      ({ url, connection: publicConnection } = await connectToLaunchedBrowser(
+        profile,
+      ));
     } catch (error) {
       error.message += ` (launched ${binary} pid ${pid})`;
       throw error;
     }
-    publicConnection = await CdpConnection.connect(url);
   }
-  const internalConnection = await CdpConnection.connect(url);
+  const internalConnection = await connectWithRetry(url);
   const record = { profile, public: publicConnection, internal: internalConnection };
   connections.set(profile.id, record);
   publicConnection.onClose(() => {

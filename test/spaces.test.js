@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { closeBrowser, ensureBrowser, listProfiles } from "../src/chromium.js";
+import { InternalCdp } from "../src/cdp.js";
+import { installEgoLinuxBridge } from "../src/native.js";
+import { SpaceStore } from "../src/spaces.js";
+
+// Every module reads EGO_LINUX_HOME lazily, so setting it here isolates the
+// whole file from the developer's real profiles.
+process.env.EGO_LINUX_HOME = await mkdtemp(join(tmpdir(), "ego-linux-spaces-"));
+process.env.EGO_LINUX_HEADLESS = "1";
+
+async function removeHome(path) {
+  // Chromium keeps writing into the profile for a moment after Browser.close.
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      await rm(path, { recursive: true, force: true });
+      return;
+    } catch {
+      await new Promise((done) => setTimeout(done, 200));
+    }
+  }
+}
+
+async function waitFor(condition, message, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await condition()) return;
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  throw new Error(message);
+}
+
+test(
+  "spaces inherit logins, survive a browser restart and honor user control",
+  { timeout: 240_000 },
+  async (t) => {
+    const server = createServer((request, response) => {
+      const url = new URL(request.url, "http://127.0.0.1");
+      if (url.pathname === "/cookie") {
+        response.setHeader("set-cookie", `${url.searchParams.get("c")}=1; Path=/`);
+      }
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end(`<h1>${url.pathname}</h1><p>${request.headers.cookie || ""}</p>`);
+    });
+    await new Promise((done) => server.listen(0, "127.0.0.1", done));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const profileId = listProfiles()[0].id;
+    let bridge;
+    let relaunched;
+
+    try {
+      const runtime = await ensureBrowser(profileId, { headless: true });
+      const cdp = new InternalCdp(runtime.internal);
+      const profileJar = async () => {
+        const { cookies = [] } = await cdp.send("Storage.getCookies", {});
+        return cookies.map((cookie) => cookie.name);
+      };
+      const spaceJar = async (contextId) => {
+        const { cookies = [] } = await cdp.send("Storage.getCookies", {
+          browserContextId: contextId,
+        });
+        return cookies.map((cookie) => cookie.name);
+      };
+
+      await t.test("a Space is seeded with the profile's cookies", async () => {
+        await cdp.send("Target.createTarget", { url: `${base}/cookie?c=seed` });
+        await waitFor(
+          async () => (await profileJar()).includes("seed"),
+          "seed cookie never reached the profile context",
+        );
+        bridge = await installEgoLinuxBridge({ headless: true });
+        const task = await bridge.ego.createTaskSpace("parity");
+        bridge.ego.useTaskSpace(task.id);
+        const space = new SpaceStore(
+          listProfiles().find((profile) => profile.id === profileId),
+        ).byId(task.id);
+        assert.ok((await spaceJar(space.contextId)).includes("seed"));
+      });
+
+      await t.test("a login made later reaches the Space on its next tab", async () => {
+        const [task] = await bridge.listSpaces();
+        await cdp.send("Target.createTarget", { url: `${base}/cookie?c=late` });
+        await waitFor(
+          async () => (await profileJar()).includes("late"),
+          "late cookie never reached the profile context",
+        );
+        const space = new SpaceStore(
+          listProfiles().find((profile) => profile.id === profileId),
+        ).byId(task.id);
+        assert.ok(!(await spaceJar(space.contextId)).includes("late"));
+        bridge.ego.useTaskSpace(task.id);
+        await bridge.ego.createTab(`${base}/page-b`);
+        assert.ok((await spaceJar(space.contextId)).includes("late"));
+        const recorded = new SpaceStore(
+          listProfiles().find((profile) => profile.id === profileId),
+        ).byId(task.id).tabs;
+        assert.ok(recorded.some((tab) => tab.url.includes("/page-b")));
+      });
+
+      await t.test("a restarted browser reopens the Space's tabs", async () => {
+        const [task] = await bridge.listSpaces();
+        bridge.dispose();
+        await closeBrowser(profileId);
+        // Chromium can leave DevToolsActivePort behind; the endpoint going away
+        // is the condition that matters, not the file.
+        await waitFor(
+          async () => (await ensureBrowser(profileId, { launch: false })) === null,
+          "browser never finished closing",
+          20_000,
+        );
+
+        relaunched = await installEgoLinuxBridge({ headless: true });
+        relaunched.ego.useTaskSpace(task.id);
+        const { tabs } = await relaunched.ego.listTabs();
+        const urls = tabs.map((tab) => tab.url);
+        assert.ok(urls.some((url) => url.includes("/page-b")), urls.join(","));
+      });
+
+      await t.test("user control pauses and resumes the agent", async () => {
+        const [task] = await relaunched.listSpaces();
+        await relaunched.setSpaceOwnership(task.id, "agentDelegatedToUser");
+        const blocked = await relaunched.ego.createTab(`${base}/blocked`);
+        assert.equal(blocked.error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+        await assert.rejects(
+          relaunched.ego.snapshot({ maxResultLength: 8 }),
+          (error) => error.error_code === "EGO_TASK_SPACE_USER_IN_CONTROL",
+        );
+
+        await relaunched.setSpaceOwnership(task.id, "agent");
+        const allowed = await relaunched.ego.createTab(`${base}/allowed`);
+        assert.equal(
+          typeof allowed.targetId,
+          "string",
+          `createTab after takeover: ${JSON.stringify(allowed)}`,
+        );
+
+        const synced = await relaunched.syncSpaces();
+        assert.ok(synced.length >= 1);
+        assert.ok(synced.every((entry) => typeof entry.added === "number"));
+      });
+    } finally {
+      bridge?.dispose();
+      relaunched?.dispose();
+      await closeBrowser(profileId).catch(() => {});
+      await new Promise((done) => server.close(done));
+      await removeHome(process.env.EGO_LINUX_HOME);
+    }
+  },
+);

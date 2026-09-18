@@ -5,26 +5,34 @@
  * Chromium primitive is a browser context: its own cookie jar, storage and
  * window, still driven by the same browser process. Registering Spaces in a
  * JSON file next to the profile lets separate CLI runs (parallel agents) share
- * the same live contexts.
+ * the same live contexts — and a user-run `ego-browser handoff` can change
+ * ownership while an agent is still holding them.
  *
  * ponytail: registry writes are last-writer-wins with an id retry; a real lock
  * only matters if many agents create Spaces at the exact same moment.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { readProfileCookies } from "./chromium.js";
 
+const MAX_RESTORED_TABS = 25;
+const RELOAD_TTL_MS = 1000;
+
 export class SpaceStore {
   #profile;
   #path;
   #state = { nextId: 1, spaces: [] };
+  #mtimeMs = 0;
+  #checkedAt = 0;
+  #dirty = false;
 
   constructor(profile) {
     this.#profile = profile;
     this.#path = join(profile.dir, "spaces.json");
     this.#state = loadState(this.#path);
+    this.#rememberMtime();
   }
 
   get profile() {
@@ -59,6 +67,7 @@ export class SpaceStore {
     const space = this.#state.spaces.find((entry) => entry.id === Number(id));
     if (!space) return null;
     Object.assign(space, patch);
+    this.#dirty = true;
     return { ...space };
   }
 
@@ -68,14 +77,87 @@ export class SpaceStore {
     this.#state.spaces = this.#state.spaces.filter(
       (entry) => entry.id !== numeric,
     );
+    if (this.#state.spaces.length !== before) this.#dirty = true;
     return this.#state.spaces.length !== before;
+  }
+
+  /**
+   * Pick up registry changes made by another process (a parallel agent or the
+   * user running `ego-browser handoff`). Cheap: one stat, and only when the TTL
+   * has elapsed. `ttl <= 0` forces a reload, which callers use right after an
+   * external write instead of trusting millisecond timestamps.
+   */
+  reloadIfStale(ttl = RELOAD_TTL_MS) {
+    const now = Date.now();
+    if (ttl > 0 && now - this.#checkedAt < ttl) return false;
+    this.#checkedAt = now;
+    const mtimeMs = mtimeOf(this.#path);
+    if (ttl > 0 && mtimeMs === this.#mtimeMs) return false;
+    this.#state = loadState(this.#path);
+    this.#mtimeMs = mtimeMs;
+    this.#dirty = false;
+    return true;
+  }
+
+  /** Remember the live tab inventory so a restarted browser can reopen it. */
+  recordTabs(id, targets) {
+    const space = this.#state.spaces.find((entry) => entry.id === Number(id));
+    if (!space) return;
+    const tabs = targets
+      .filter((target) => typeof target?.url === "string" && target.url.length > 0)
+      .map((target) => ({
+        targetId: target.targetId,
+        url: target.url,
+        title: target.title || "",
+      }));
+    const previous = JSON.stringify(space.tabs || []);
+    if (previous === JSON.stringify(tabs)) return;
+    space.tabs = tabs;
+    this.#dirty = true;
+  }
+
+  get dirty() {
+    return this.#dirty;
   }
 
   async save() {
     const temp = `${this.#path}.${process.pid}.tmp`;
     await writeFile(temp, `${JSON.stringify(this.#state, null, 2)}\n`);
     await rename(temp, this.#path);
+    this.#afterWrite();
     return this;
+  }
+
+  /** Flush from a `process.on("exit")` or dispose path, where async is unsafe. */
+  saveSync() {
+    if (!this.#dirty) return this;
+    const temp = `${this.#path}.${process.pid}.exit.tmp`;
+    try {
+      writeFileSync(temp, `${JSON.stringify(this.#state, null, 2)}\n`);
+      renameSync(temp, this.#path);
+      this.#afterWrite();
+    } catch {
+      // A failed flush must never mask the real exit path.
+    }
+    return this;
+  }
+
+  #afterWrite() {
+    this.#dirty = false;
+    this.#rememberMtime();
+  }
+
+  #rememberMtime() {
+    this.#mtimeMs = mtimeOf(this.#path);
+    this.#checkedAt = Date.now();
+  }
+}
+
+function mtimeOf(path) {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
   }
 }
 
@@ -88,7 +170,7 @@ function loadState(path) {
       Number.isSafeInteger(parsed.nextId) && parsed.nextId > 0
         ? parsed.nextId
         : parsed.spaces.reduce((max, space) => Math.max(max, space.id + 1), 1);
-    return { nextId, spaces: parsed.spaces.filter(isSpace) };
+    return { nextId, spaces: parsed.spaces.filter(isSpace).map(sanitize) };
   } catch {
     return { nextId: 1, spaces: [] };
   }
@@ -104,6 +186,13 @@ function isSpace(space) {
     typeof space.contextId === "string" &&
     space.contextId.length > 0
   );
+}
+
+function sanitize(space) {
+  const tabs = Array.isArray(space.tabs)
+    ? space.tabs.filter((tab) => typeof tab?.url === "string" && tab.url.length > 0)
+    : [];
+  return { ...space, tabs };
 }
 
 export async function listBrowserContexts(internalCdp) {
@@ -138,9 +227,36 @@ async function createContext(internalCdp) {
   return browserContextId;
 }
 
-async function seedCookies(internalCdp, contextId) {
-  const cookies = await readProfileCookies(internalCdp);
-  if (cookies.length === 0) return 0;
+function cookieKey(cookie) {
+  return `${cookie.name}\u0000${cookie.domain}\u0000${cookie.path}`;
+}
+
+/**
+ * Merge the profile's current cookies into a Space.
+ *
+ * The Space keeps its own jar (that is what isolation means), but a logged-in
+ * profile should keep flowing in: callers invoke this when a Space gets a new
+ * tab, so a login the user made after the Space was created still reaches it.
+ * Existing Space cookies always win, so an agent's own login is never
+ * clobbered by the profile's older session.
+ */
+export async function syncCookies(internalCdp, contextId) {
+  const source = await readProfileCookies(internalCdp);
+  if (source.length === 0) return 0;
+  let existing = [];
+  try {
+    ({ cookies: existing = [] } =
+      await internalCdp.send("Storage.getCookies", { browserContextId: contextId }));
+  } catch {
+    // Older Chromium builds lack the browserContextId parameter.
+  }
+  const known = new Set(existing.map(cookieKey));
+  const missing = source.filter((cookie) => !known.has(cookieKey(cookie)));
+  if (missing.length === 0) return 0;
+  return writeCookies(internalCdp, contextId, missing);
+}
+
+async function writeCookies(internalCdp, contextId, cookies) {
   try {
     await internalCdp.send("Storage.setCookies", {
       cookies,
@@ -173,25 +289,67 @@ async function seedCookies(internalCdp, contextId) {
 }
 
 /**
+ * Reopen the tabs a Space had before the browser exited. Page storage inside
+ * those tabs is gone — browser contexts are not durable — but the URLs,
+ * ordering and active tab come back, and cookies are re-merged from the
+ * profile first.
+ */
+async function restoreTabs(internalCdp, contextId, space) {
+  const recorded = (space.tabs || []).slice(0, MAX_RESTORED_TABS);
+  const previousActive = space.activeTargetId;
+  let activeTargetId;
+  const tabs = [];
+  for (const tab of recorded) {
+    try {
+      const { targetId } = await internalCdp.send("Target.createTarget", {
+        url: tab.url,
+        browserContextId: contextId,
+      });
+      tabs.push({ targetId, url: tab.url, title: tab.title || "" });
+      if (tab.targetId === previousActive) activeTargetId = targetId;
+    } catch {
+      // Internal or now-invalid URLs are skipped; the rest still restore.
+    }
+  }
+  if (tabs.length === 0) {
+    const { targetId } = await internalCdp.send("Target.createTarget", {
+      url: "about:blank",
+      browserContextId: contextId,
+    });
+    activeTargetId = targetId;
+    tabs.push({ targetId, url: "about:blank", title: "" });
+  }
+  return { activeTargetId: activeTargetId ?? null, tabs };
+}
+
+/**
  * Make sure a Space points at a live browser context. Chromium browser contexts
- * do not survive a browser restart, so a stale Space comes back as a fresh,
- * empty workspace with the same name and id.
+ * do not survive a browser restart, so a stale Space is rebuilt: profile
+ * cookies are merged and its recorded tabs reopen.
  */
 export async function ensureSpaceContext(internalCdp, store, space) {
   const live = await listBrowserContexts(internalCdp);
   if (live.has(space.contextId)) return space;
   const contextId = await createContext(internalCdp);
-  await seedCookies(internalCdp, contextId);
-  return store.update(space.id, {
+  await syncCookies(internalCdp, contextId);
+  const { activeTargetId, tabs } = await restoreTabs(
+    internalCdp,
     contextId,
-    activeTargetId: undefined,
+    space,
+  );
+  const updated = store.update(space.id, {
+    contextId,
+    activeTargetId: activeTargetId ?? undefined,
     createdAt: space.createdAt ?? Date.now(),
+    restoredTabs: tabs.length,
   });
+  store.recordTabs(space.id, tabs);
+  return updated;
 }
 
 export async function createSpace(internalCdp, store, name) {
   const contextId = await createContext(internalCdp);
-  const seeded = await seedCookies(internalCdp, contextId);
+  const seeded = await syncCookies(internalCdp, contextId);
   // A new Space starts with exactly one default tab, like ego lite's.
   const { targetId } = await internalCdp.send("Target.createTarget", {
     url: "about:blank",
@@ -207,6 +365,7 @@ export async function createSpace(internalCdp, store, name) {
     profileId: store.profile.id,
     profileName: store.profile.name,
     seededCookies: seeded,
+    tabs: [{ targetId, url: "about:blank", title: "" }],
   });
   await store.save();
   return space;

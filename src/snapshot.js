@@ -20,6 +20,14 @@ const ROLE_ALIASES = new Map([
   ["textfield", "textbox"],
 ]);
 
+const VALUE_ROLES = new Set([
+  "combobox",
+  "searchbox",
+  "slider",
+  "spinbutton",
+  "textbox",
+]);
+
 const STRUCTURAL_ROLES = new Set([
   "generic",
   "inlinetextbox",
@@ -285,8 +293,33 @@ function registerRef(ctx, node, role, name, frameId) {
       ref.loc = `role:${role}[name=${JSON.stringify(name)}]`;
     }
   }
+  // Current field state belongs in the snapshot: without it an agent has to
+  // spend an evaluate() call to learn what a form already contains. Chromium
+  // masks password fields, so their value is safe to print.
+  const value = valueOfNode(node, role);
+  if (value !== undefined) ref.value = value;
+  const checked = checkedOfNode(node);
+  if (checked !== undefined) ref.checked = checked;
   ctx.refs.push(ref);
   return ref;
+}
+
+function valueOfNode(node, role) {
+  if (!VALUE_ROLES.has(role)) return undefined;
+  const raw = node.value?.value;
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw);
+  return typeof raw === "string" ? raw : undefined;
+}
+
+function checkedOfNode(node) {
+  for (const property of node.properties || []) {
+    if (property?.name !== "checked") continue;
+    const value = property.value?.value;
+    if (value === undefined || value === null || value === "") continue;
+    return String(value);
+  }
+  return undefined;
 }
 
 /** Href locators are only stable when one link in the frame owns the target. */
@@ -329,6 +362,8 @@ function line(role, name, ref) {
   if (ref) {
     const metadata = [`ref=${ref.refId}`];
     if (ref.href) metadata.push(`href=${ref.href}`);
+    if (ref.value !== undefined) metadata.push(`value=${JSON.stringify(ref.value)}`);
+    if (ref.checked !== undefined) metadata.push(`checked=${ref.checked}`);
     if (ref.loc) metadata.push(`loc=${ref.loc}`);
     parts.push(`[${metadata.join(", ")}]`);
   }

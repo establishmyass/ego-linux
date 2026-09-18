@@ -39,7 +39,11 @@ Usage:
   ego-browser profiles                     list profiles
   ego-browser import-chrome [profileId]    copy Chrome logins/cookies into a profile
   ego-browser create-profile <name>        add a profile
-  ego-browser stop [profileId]             close the browser for a profile
+  ego-browser spaces                       list task spaces and their status
+  ego-browser handoff <name|id>            reserve a space for the user (agent pauses)
+  ego-browser takeover <name|id>           return a space to the agent
+  ego-browser sync [--profile <id>]        push profile cookies into every space
+  ego-browser stop [profileId]             record tabs and close the browser
   ego-browser doctor                       show resolved paths and browsers
 
 Environment:
@@ -60,7 +64,11 @@ async function main(argv) {
   if (command === "profiles") return printProfiles();
   if (command === "import-chrome") return runImportChrome(rest[0]);
   if (command === "create-profile") return runCreateProfile(rest[0]);
-  if (command === "stop") return runStop(rest[0]);
+  if (command === "spaces") return runSpaces();
+  if (command === "handoff") return runOwnership(rest[0], "agentDelegatedToUser");
+  if (command === "takeover") return runOwnership(rest[0], "agent");
+  if (command === "sync") return runSync(rest);
+  if (command === "stop") return runStop(rest);
   if (command === "doctor") return runDoctor();
   if (command.startsWith("--")) return runNodejs(argv);
   process.stderr.write(`Unknown command: ${command}\n\n${HELP}`);
@@ -163,9 +171,57 @@ function runCreateProfile(name) {
   return 0;
 }
 
-async function runStop(profileId) {
+async function runStop(rest) {
+  const positional = rest.find((arg) => !arg.startsWith("-"));
+  const flags = parseFlags(rest.filter((arg) => arg !== positional));
+  const profileId = flags.profile ?? positional;
+  // Record the live tab inventory first: the browser context dies with the
+  // process, and the registry is what lets a Space reopen its tabs next time.
+  const bridge = await installEgoLinuxBridge({ profileId, lazy: true });
+  await bridge.flushTabs(profileId).catch(() => {});
+  bridge.dispose();
   const stopped = await closeBrowser(profileId);
   process.stdout.write(stopped ? "browser closed\n" : "no running browser\n");
+  return 0;
+}
+
+async function runSpaces() {
+  const bridge = await installEgoLinuxBridge({ lazy: true });
+  const spaces = await bridge.listSpaces();
+  bridge.dispose();
+  process.stdout.write(`${JSON.stringify({ spaces }, null, 2)}\n`);
+  return 0;
+}
+
+async function runOwnership(reference, ownership) {
+  if (!reference) {
+    throw new Error("handoff/takeover requires a task space name or id");
+  }
+  const bridge = await installEgoLinuxBridge({ lazy: true });
+  const id = /^\d+$/.test(reference) ? Number(reference) : reference;
+  const updated = await bridge.setSpaceOwnership(id, ownership);
+  bridge.dispose();
+  const label = ownership === "agent" ? "agent" : "user";
+  process.stdout.write(
+    `${updated.id} ${updated.name} (${updated.profileId}): control=${label}\n`,
+  );
+  return 0;
+}
+
+async function runSync(rest) {
+  const flags = parseFlags(rest);
+  const bridge = await installEgoLinuxBridge({ profileId: flags.profile });
+  const results = await bridge.syncSpaces(flags.profile);
+  bridge.dispose();
+  if (results.length === 0) {
+    process.stdout.write("no spaces to sync\n");
+    return 0;
+  }
+  for (const result of results) {
+    process.stdout.write(
+      `space ${result.spaceId} "${result.name}" (${result.profileId}): +${result.added} cookie(s)\n`,
+    );
+  }
   return 0;
 }
 

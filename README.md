@@ -90,12 +90,22 @@ Rules derived from the harness parsers (`snapshot-result.ts`,
 
 ```text
 ego-browser nodejs [--sdk-path <bundle>] [--profile <id>] [--headless] <<'JS' … JS
+  -e '<js>'                              run a script without a heredoc
 ego-browser profiles                     list profiles
 ego-browser import-chrome [profileId]    copy Chrome cookies/logins/bookmarks/localStorage
 ego-browser create-profile <name>        add a profile
-ego-browser stop [profileId]             close the browser for a profile
+ego-browser spaces                       list Spaces, ownership and recorded tabs
+ego-browser handoff <name|id>            reserve a Space for the user; the agent pauses
+ego-browser takeover <name|id>           return a Space to the agent
+ego-browser sync                         push the profile's cookies into every Space
+ego-browser stop [profileId]             record tabs, then close the browser
 ego-browser doctor                       resolved browser, data dir, profiles
 ```
+
+`handoff` / `takeover` are the Linux stand-in for ego lite's control UI: they
+edit the registry only, so they work while an agent process is running, and the
+agent observes the change on its next call (a hand-off makes mutating bindings
+answer `EGO_TASK_SPACE_USER_IN_CONTROL`, exactly like the native boundary).
 
 Environment: `EGO_LINUX_HOME`, `EGO_LINUX_PROFILE`, `EGO_LINUX_CHROMIUM`,
 `EGO_LINUX_HEADLESS=1`, `EGO_BROWSER_SDK`, `EGO_LINUX_CHROME_DIR` (source for
@@ -121,10 +131,26 @@ EGO_BROWSER_REAL_E2E_CLI=../../ego-linux/bin/ego-browser \
 EGO_LINUX_HEADLESS=1 npm run e2e
 ```
 
+## Space lifecycle
+
+- **Logins flow into a Space, not just once.** A Space merges the profile's
+  current cookies at creation and again every time it opens a new tab, so a
+  login the user made afterwards still reaches it. Cookies already inside the
+  Space always win; nothing is copied back into the profile.
+- **Spaces survive a browser restart.** `stop` records the live tab URLs first;
+  when the next run reopens the Space, its tabs and active tab come back and
+  the cookie merge runs again. Page storage inside those tabs does not survive
+  (browser contexts are not durable) — URLs and logins do.
+- **Form state is in the snapshot.** Textboxes, comboboxes, sliders and
+  checkboxes print `value=` / `checked=` metadata, so reading a filled form
+  does not cost an extra `page.evaluate()`. Chromium masks password values.
+
 ## Verification
 
-`npm test` runs 7 unit tests over the snapshot renderer and one real-Chromium
-smoke test (skipped when Chromium or the SDK bundle is missing).
+`npm test` runs unit tests over the snapshot renderer, a real-Chromium smoke
+test, and an integration suite covering cookie seeding and late sync, Space
+restore after a browser restart, and user-control handoff/takeover (the
+browser-backed tests skip when Chromium or the SDK bundle is missing).
 
 Against the upstream suite on Chromium 153 / Node 26:
 
@@ -164,10 +190,16 @@ collide or leak between them.
 
 ## Limitations
 
-- A Space copies the profile's cookies when it is created. Logins added to the
-  profile afterwards need a new Space (or a future live-cookie sync).
-- Browser contexts do not survive a browser restart; a Space keeps its id and
-  name and comes back as a fresh workspace.
+- Page storage inside a restored Space is gone: browser contexts are not
+  durable, so only cookie state and tab URLs come back.
+- Only cookies sync between profile and Space; localStorage/IndexedDB-based
+  sessions stay where they were created.
+- User control is registry state. There is no in-browser overlay, and Chromium
+  exposes no CDP event for permission prompts or a manual takeover, so those
+  cannot auto-pause the agent the way the patched engine does.
+- The snapshot is an AX-tree reconstruction: stable locators are `role+name`
+  and `href`, `includeActionMarks` is a locator hint rather than the native
+  mark, and each snapshot re-reads every frame (no caching).
 - `import-chrome` is a manual, explicit command: it copies cookies, login data,
   preferences, bookmarks and localStorage, and never uploads anything.
 - No macOS `upgrade`/autostart commands: this is the browser bridge, not an

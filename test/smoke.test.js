@@ -61,7 +61,15 @@ test(
     } finally {
       await new Promise((done) => server.close(done));
       await runCli(home, "", "stop").catch(() => {});
-      await rm(home, { recursive: true, force: true });
+      // Chromium keeps writing into the profile for a moment after close.
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        try {
+          await rm(home, { recursive: true, force: true });
+          break;
+        } catch {
+          await new Promise((done) => setTimeout(done, 200));
+        }
+      }
     }
   },
 );

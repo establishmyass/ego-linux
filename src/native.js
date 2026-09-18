@@ -34,6 +34,7 @@ import {
   ensureSpaceContext,
   listContextTargets,
   SpaceStore,
+  syncCookies,
 } from "./spaces.js";
 
 export const VERSION = "0.1.0";
@@ -86,11 +87,12 @@ export class EgoLinuxBridge {
   #sessionTargets = new Map();
   #ego = null;
   #headless;
-  #onSaveError = null;
+  #lazy = false;
 
   constructor(options = {}) {
     this.#defaultProfileId = options.profileId;
     this.#headless = options.headless ?? process.env.EGO_LINUX_HEADLESS === "1";
+    this.#lazy = options.lazy === true;
   }
 
   get ego() {
@@ -98,11 +100,16 @@ export class EgoLinuxBridge {
   }
 
   async install(target = globalThis) {
-    const runtime = await this.#runtime(this.#defaultProfileId);
-    for (const space of runtime.store.list()) {
-      if (space.activeTargetId) {
-        this.#activeTargets.set(space.id, space.activeTargetId);
+    if (!this.#lazy) {
+      const runtime = await this.#runtime(this.#defaultProfileId);
+      for (const space of runtime.store.list()) {
+        if (space.activeTargetId) {
+          this.#activeTargets.set(space.id, space.activeTargetId);
+        }
       }
+      // Tab inventory recorded during a run must survive an exit that skips
+      // dispose() (a hard stop, an uncaught throw in the SDK path).
+      process.once("exit", () => this.flushSync());
     }
     const ego = {};
     this.#ego = ego;
@@ -113,6 +120,7 @@ export class EgoLinuxBridge {
 
   /** Drop only the native connections; the browser stays alive on purpose. */
   dispose() {
+    this.flushSync();
     for (const runtime of this.#runtimes.values()) {
       runtime.internalCdp.detachAll();
       runtime.public.close();
@@ -121,12 +129,132 @@ export class EgoLinuxBridge {
     this.#runtimes.clear();
   }
 
-  async #runtime(profileId) {
+  /** Synchronous registry flush, safe from `process.on("exit")`. */
+  flushSync() {
+    for (const runtime of this.#runtimes.values()) runtime.store.saveSync();
+  }
+
+  /** Every registered Space across profiles; used by the user-facing CLI. */
+  async listSpaces() {
+    const spaces = [];
+    for (const profile of listProfiles()) {
+      const store = new SpaceStore(profile);
+      for (const space of store.list()) {
+        spaces.push({
+          id: space.id,
+          name: space.name,
+          profileId: profile.id,
+          ownership: space.ownership || "agent",
+          tabs: (space.tabs || []).map((tab) => tab.url),
+        });
+      }
+    }
+    spaces.sort((left, right) => left.id - right.id);
+    return spaces;
+  }
+
+  /**
+   * User-side control transfer (`ego-browser handoff` / `takeover`). Unlike the
+   * script-side bindings this touches only the registry, so it works while an
+   * agent process is running; the agent picks the change up on its next call.
+   */
+  async setSpaceOwnership(reference, ownership) {
+    const matches = [];
+    for (const profile of listProfiles()) {
+      const store = new SpaceStore(profile);
+      if (typeof reference === "number") {
+        const space = store.byId(reference);
+        if (space) matches.push({ store, space });
+      } else {
+        for (const space of store.list()) {
+          if (space.name === reference) matches.push({ store, space });
+        }
+      }
+    }
+    if (matches.length === 0) {
+      throw new Error(`task space not found: ${reference}`);
+    }
+    if (matches.length > 1) {
+      throw new Error(
+        `task space name is ambiguous: ${reference} (use the numeric id)`,
+      );
+    }
+    const [{ store, space }] = matches;
+    const updated = store.update(space.id, { ownership });
+    await store.save();
+    // An agent process may hold a live runtime with a cached registry; make it
+    // observe the user's control change on its next call instead of waiting for
+    // the reload TTL.
+    this.#runtimes.get(store.profile.id)?.store.reloadIfStale(0);
+    return {
+      id: updated.id,
+      name: updated.name,
+      profileId: store.profile.id,
+      ownership,
+    };
+  }
+
+  /** Push the profile cookie jar into every Space (`ego-browser sync`). */
+  async syncSpaces(profileId) {
+    const results = [];
+    const profiles = profileId ? [resolveProfile(profileId)] : listProfiles();
+    for (const profile of profiles) {
+      const store = new SpaceStore(profile);
+      store.reloadIfStale(0);
+      const spaces = store.list();
+      if (spaces.length === 0) continue;
+      const runtime = await this.#runtime(profile.id);
+      for (const space of spaces) {
+        const target = runtime.store.byId(space.id);
+        if (!target) continue;
+        const live = await ensureSpaceContext(
+          runtime.internalCdp,
+          runtime.store,
+          target,
+        );
+        const added = await syncCookies(runtime.internalCdp, live.contextId);
+        results.push({
+          spaceId: live.id,
+          name: live.name,
+          profileId: profile.id,
+          added,
+        });
+      }
+      await runtime.store.save();
+    }
+    return results;
+  }
+
+  /** Record live tabs so a browser restart can reopen each Space. */
+  async flushTabs(profileId) {
+    const profiles = profileId ? [resolveProfile(profileId)] : listProfiles();
+    const results = [];
+    for (const profile of profiles) {
+      const runtime = await this.#runtime(profile.id, { launch: false });
+      if (!runtime) continue;
+      for (const space of runtime.store.list()) {
+        const targets = await listContextTargets(
+          runtime.internalCdp,
+          space.contextId,
+        );
+        if (targets.length > 0) runtime.store.recordTabs(space.id, targets);
+      }
+      runtime.store.saveSync();
+      results.push({ profileId: profile.id });
+    }
+    return results;
+  }
+
+  async #runtime(profileId, options = {}) {
     const profile = resolveProfile(profileId);
     const existing = this.#runtimes.get(profile.id);
     if (existing && !existing.public.closed) return existing;
-    const { public: publicConnection, internal: internalConnection } =
-      await ensureBrowser(profile.id, { headless: this.#headless });
+    const connections = await ensureBrowser(profile.id, {
+      headless: this.#headless,
+      launch: options.launch !== false,
+    });
+    if (!connections) return null;
+    const { public: publicConnection, internal: internalConnection } = connections;
     const runtime = new ProfileRuntime(
       profile,
       publicConnection,
@@ -294,15 +422,18 @@ export class EgoLinuxBridge {
       };
     }
     for (const runtime of this.#runtimes.values()) {
+      runtime.store.reloadIfStale();
       const space = runtime.store.byId(this.#selectedId);
       if (space) return { runtime, space };
     }
     const selectedId = this.#selectedId;
     for (const profile of listProfiles()) {
       const store = new SpaceStore(profile);
+      store.reloadIfStale(0);
       const space = store.byId(selectedId);
       if (!space) continue;
       const runtime = await this.#runtime(profile.id);
+      runtime.store.reloadIfStale(0);
       const live = runtime.store.byId(selectedId);
       if (!live) break;
       return { runtime, space: live };
@@ -318,7 +449,9 @@ export class EgoLinuxBridge {
   async #listTaskSpaces() {
     const taskSpaces = [];
     for (const profile of listProfiles()) {
-      for (const space of new SpaceStore(profile).list()) {
+      const store = new SpaceStore(profile);
+      store.reloadIfStale(0);
+      for (const space of store.list()) {
         taskSpaces.push({
           taskId: space.name,
           id: space.id,
@@ -388,8 +521,11 @@ export class EgoLinuxBridge {
       throw typeError("claimTaskSpace name must be a string");
     }
     for (const profile of listProfiles()) {
-      if (!new SpaceStore(profile).byId(id)) continue;
+      const store = new SpaceStore(profile);
+      store.reloadIfStale(0);
+      if (!store.byId(id)) continue;
       const runtime = await this.#runtime(profile.id);
+      runtime.store.reloadIfStale(0);
       const found = runtime.store.byId(id);
       if (!found) break;
       const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, found);
@@ -434,6 +570,9 @@ export class EgoLinuxBridge {
     const { runtime, space } = selected;
     if (space.ownership !== "agent") return controlError();
     const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, space);
+    // A new tab is the natural moment to pull in logins the profile gained
+    // after this Space was created.
+    await syncCookies(runtime.internalCdp, live.contextId);
     const { targetId } = await runtime.internalCdp.send("Target.createTarget", {
       url,
       browserContextId: live.contextId,
@@ -445,14 +584,22 @@ export class EgoLinuxBridge {
     this.#activeTargets.set(live.id, targetId);
     this.#targetContexts.set(targetId, live.contextId);
     runtime.store.update(live.id, { activeTargetId: targetId });
+    runtime.store.recordTabs(
+      live.id,
+      await listContextTargets(runtime.internalCdp, live.contextId),
+    );
     await runtime.store.save();
     return { targetId, url, title: "", active: true };
   }
 
   async #listTabs(runtime, space) {
     if (space.ownership !== "agent") return controlError();
-    const targets = await listContextTargets(runtime.internalCdp, space.contextId);
-    const activeId = this.#activeTarget(space, targets);
+    // A Space whose browser died comes back with its recorded tabs here.
+    const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, space);
+    const targets = await listContextTargets(runtime.internalCdp, live.contextId);
+    runtime.store.recordTabs(live.id, targets);
+    if (runtime.store.dirty) await runtime.store.save();
+    const activeId = this.#activeTarget(live, targets);
     return {
       tabs: targets.map((target, index) => ({
         index,
@@ -488,13 +635,18 @@ export class EgoLinuxBridge {
     if (isFastProbe(options.maxResultLength)) {
       return { content: "root\n", refs: [] };
     }
-    const targets = await listContextTargets(runtime.internalCdp, space.contextId);
-    const targetId = this.#activeTarget(space, targets);
+    // Revive a Space whose browser died before reading it, so a snapshot after
+    // a restart sees the restored tabs instead of an empty workspace.
+    const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, space);
+    const targets = await listContextTargets(runtime.internalCdp, live.contextId);
+    runtime.store.recordTabs(live.id, targets);
+    const targetId = this.#activeTarget(live, targets);
     if (!targetId) {
       throw Object.assign(new Error("no web contents in this task space"), {
         error_code: EGO_CODES.WEB_CONTENTS_UNAVAILABLE,
       });
     }
+    if (runtime.store.dirty) await runtime.store.save();
     try {
       const collected = await collectAccessibility(runtime.internalCdp, targetId);
       try {
@@ -589,6 +741,7 @@ export class EgoLinuxBridge {
   #selectedSpaceSync() {
     if (this.#selectedId === null) return null;
     for (const runtime of this.#runtimes.values()) {
+      runtime.store.reloadIfStale();
       const space = runtime.store.byId(this.#selectedId);
       if (space) return { runtime, space };
     }

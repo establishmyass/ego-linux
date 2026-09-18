@@ -13,6 +13,7 @@ function axNode(nodeId, role, name, options = {}) {
   if (options.backend !== undefined) node.backendDOMNodeId = options.backend;
   if (options.ignored) node.ignored = true;
   if (options.properties) node.properties = options.properties;
+  if (options.value !== undefined) node.value = { value: options.value };
   return node;
 }
 
@@ -158,6 +159,25 @@ test("focusable named containers get refs, static text children dedupe", () => {
     .split("\n")
     .filter((line) => line.includes("Edit saved link"));
   assert.equal(nameLines.length, 1, text(result));
+});
+
+test("field state prints value and checked metadata", () => {
+  const main = frame("F1", [
+    axNode(1, "RootWebArea", "", { backend: 1, childIds: [2, 3, 4] }),
+    axNode(2, "textbox", "Email", { backend: 2, value: "a@b.c" }),
+    axNode(3, "checkbox", "Agree", {
+      backend: 3,
+      properties: [{ name: "checked", value: { value: "true" } }],
+    }),
+    axNode(4, "combobox", "Month", { backend: 4, value: "Feb" }),
+  ]);
+  const result = buildSnapshot(collected([main]), { scope: "full_page" });
+  const content = text(result);
+  assert.match(content, /textbox "Email" \[ref=1, value="a@b\.c", loc=/);
+  assert.match(content, /checkbox "Agree" \[ref=2, checked=true, loc=/);
+  assert.match(content, /combobox "Month" \[ref=3, value="Feb", loc=/);
+  assert.equal(result.refs[0].value, "a@b.c");
+  assert.equal(result.refs[1].checked, "true");
 });
 
 test("fast probe short-circuit covers the control probe", () => {
