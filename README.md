@@ -114,13 +114,15 @@ Environment: `EGO_LINUX_HOME`, `EGO_LINUX_PROFILE`, `EGO_LINUX_CHROMIUM`,
 ### Installing for agents
 
 ```bash
-ln -sf "$PWD/bin/ego-browser" ~/.local/bin/ego-browser   # `ego-browser` on PATH
+ln -sf "$PWD/bin/ego-browser" ~/.local/bin/ego-browser                        # CLI on PATH
+ln -sfn "$PWD/skills/ego-browser-linux" ~/.agents/skills/ego-browser-linux    # agent skill
 ```
 
-The pi skill at `~/.agents/skills/ego-browser-linux/SKILL.md` makes agents reach
-for the browser on their own and points them at the canonical ego-browser API
-guide bundled in `dist/out/ego-browser/`. Any other skill or agent that expects
-`ego-browser nodejs` works unchanged once the symlink is in place.
+`skills/ego-browser-linux/SKILL.md` is the agent-facing guide. pi and DeepSeek
+Harness both discover `~/.agents/skills` and follow the directory symlink, so
+the repo stays the single copy; the skill points at the canonical ego-browser
+API guide bundled in `dist/out/ego-browser/`. Any other skill or agent that
+expects `ego-browser nodejs` works unchanged once the CLI symlink is in place.
 
 `nodejs --sdk-path` is the same contract the macOS launcher exposes, so the
 upstream real-browser E2E suite runs against this bridge:
