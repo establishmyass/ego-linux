@@ -1,0 +1,605 @@
+/**
+ * Linux implementation of the `globalThis.ego` native bindings.
+ *
+ * The macOS ego lite app injects this object into `ego-browser nodejs`. This
+ * module reverse-engineers the same surface on top of a stock Chromium:
+ *
+ *   profiles   -> private --user-data-dir profiles
+ *   task spaces-> isolated browser contexts (one window each)
+ *   tabs       -> page targets inside the Space's context
+ *   snapshot   -> Accessibility.getFullAXTree rendered into the native format
+ *   CDP        -> one browser-level WebSocket the SDK sends raw messages on
+ *
+ * The SDK stream and the bridge's own CDP calls use separate connections, so
+ * request ids and sessions can never collide.
+ */
+import {
+  createProfile,
+  ensureBrowser,
+  importChromeProfile,
+  listProfiles,
+  resolveProfile,
+} from "./chromium.js";
+import { InternalCdp } from "./cdp.js";
+import {
+  buildSnapshot,
+  collectAccessibility,
+  collectViewportVisibility,
+  filterableFrames,
+  isFastProbe,
+} from "./snapshot.js";
+import {
+  closeSpace,
+  createSpace,
+  ensureSpaceContext,
+  listContextTargets,
+  SpaceStore,
+} from "./spaces.js";
+
+export const VERSION = "0.1.0";
+
+export const EGO_CODES = Object.freeze({
+  BROWSER_UNAVAILABLE: "EGO_BROWSER_UNAVAILABLE",
+  CDP_CHANNEL_UNAVAILABLE: "EGO_CDP_CHANNEL_UNAVAILABLE",
+  CDP_SEND_FAILED: "EGO_CDP_SEND_FAILED",
+  INVALID_ARGUMENT: "EGO_INVALID_ARGUMENT",
+  OPERATION_FAILED: "EGO_OPERATION_FAILED",
+  PROFILE_NOT_FOUND: "EGO_PROFILE_NOT_FOUND",
+  SNAPSHOT_FAILED: "EGO_SNAPSHOT_FAILED",
+  TASK_SPACE_NOT_FOUND: "EGO_TASK_SPACE_NOT_FOUND",
+  TASK_SPACE_NOT_SELECTED: "EGO_TASK_SPACE_NOT_SELECTED",
+  TASK_SPACE_USER_IN_CONTROL: "EGO_TASK_SPACE_USER_IN_CONTROL",
+  WEB_CONTENTS_UNAVAILABLE: "EGO_WEB_CONTENTS_UNAVAILABLE",
+});
+
+function egoError(message, error_code) {
+  return { error: message, error_code };
+}
+
+function typeError(message) {
+  const error = new TypeError(message);
+  error.error_code = EGO_CODES.INVALID_ARGUMENT;
+  return error;
+}
+
+function controlError() {
+  return egoError("manual_takeover", EGO_CODES.TASK_SPACE_USER_IN_CONTROL);
+}
+
+class ProfileRuntime {
+  constructor(profile, publicConnection, internalConnection, options) {
+    this.profile = profile;
+    this.public = publicConnection;
+    this.internal = internalConnection;
+    this.internalCdp = new InternalCdp(internalConnection);
+    this.store = new SpaceStore(profile);
+    this.headless = options.headless;
+  }
+}
+
+export class EgoLinuxBridge {
+  #runtimes = new Map();
+  #defaultProfileId;
+  #selectedId = null;
+  #activeTargets = new Map();
+  #targetContexts = new Map();
+  #sessionTargets = new Map();
+  #ego = null;
+  #headless;
+  #onSaveError = null;
+
+  constructor(options = {}) {
+    this.#defaultProfileId = options.profileId;
+    this.#headless = options.headless ?? process.env.EGO_LINUX_HEADLESS === "1";
+  }
+
+  get ego() {
+    return this.#ego;
+  }
+
+  async install(target = globalThis) {
+    const runtime = await this.#runtime(this.#defaultProfileId);
+    for (const space of runtime.store.list()) {
+      if (space.activeTargetId) {
+        this.#activeTargets.set(space.id, space.activeTargetId);
+      }
+    }
+    const ego = {};
+    this.#ego = ego;
+    this.#define(ego);
+    target.ego = ego;
+    return ego;
+  }
+
+  /** Drop only the native connections; the browser stays alive on purpose. */
+  dispose() {
+    for (const runtime of this.#runtimes.values()) {
+      runtime.internalCdp.detachAll();
+      runtime.public.close();
+      runtime.internal.close();
+    }
+    this.#runtimes.clear();
+  }
+
+  async #runtime(profileId) {
+    const profile = resolveProfile(profileId);
+    const existing = this.#runtimes.get(profile.id);
+    if (existing && !existing.public.closed) return existing;
+    const { public: publicConnection, internal: internalConnection } =
+      await ensureBrowser(profile.id, { headless: this.#headless });
+    const runtime = new ProfileRuntime(
+      profile,
+      publicConnection,
+      internalConnection,
+      { headless: this.#headless },
+    );
+    this.#runtimes.set(profile.id, runtime);
+    await this.#wire(runtime);
+    return runtime;
+  }
+
+  async #wire(runtime) {
+    const profileId = runtime.profile.id;
+    const forward = (text) => {
+      let message = null;
+      try {
+        message = JSON.parse(text);
+      } catch {
+        // Malformed frames are not part of the CDP contract.
+      }
+      this.#track(profileId, message);
+      const callback = this.#ego?.onCDPMessage;
+      if (typeof callback === "function") {
+        try {
+          callback(text);
+        } catch (error) {
+          console.error("[ego-linux] onCDPMessage failed:", error);
+        }
+      }
+    };
+    runtime.public.onMessage(forward);
+    runtime.internal.onMessage((text) => {
+      let message = null;
+      try {
+        message = JSON.parse(text);
+      } catch {
+        return;
+      }
+      this.#track(profileId, message);
+    });
+    runtime.internalCdp
+      .send("Target.setDiscoverTargets", { discover: true })
+      .catch(() => {});
+  }
+
+  #track(profileId, message) {
+    if (!message) return;
+    const method = message.method;
+    if (!method) return;
+    const params = message.params || {};
+    if (method === "Target.targetCreated" || method === "Target.targetInfoChanged") {
+      const info = params.targetInfo;
+      if (info?.targetId) {
+        this.#targetContexts.set(info.targetId, info.browserContextId);
+      }
+      return;
+    }
+    if (method === "Target.targetDestroyed") {
+      this.#targetContexts.delete(params.targetId);
+      for (const [spaceId, activeId] of this.#activeTargets) {
+        if (activeId === params.targetId) this.#activeTargets.delete(spaceId);
+      }
+      return;
+    }
+    if (method === "Target.attachedToTarget") {
+      const info = params.targetInfo || {};
+      if (params.sessionId && info.targetId) {
+        this.#sessionTargets.set(params.sessionId, info.targetId);
+      }
+      if (info.targetId) {
+        this.#targetContexts.set(info.targetId, info.browserContextId);
+      }
+      return;
+    }
+    if (method === "Target.detachedFromTarget" && params.sessionId) {
+      this.#sessionTargets.delete(params.sessionId);
+    }
+  }
+
+  #spaceForTarget(targetId) {
+    const contextId = this.#targetContexts.get(targetId);
+    if (!contextId) return null;
+    for (const runtime of this.#runtimes.values()) {
+      const space = runtime.store
+        .list()
+        .find((entry) => entry.contextId === contextId);
+      if (space) return { runtime, space };
+    }
+    return null;
+  }
+
+  #define(ego) {
+    ego.getBrowserVersion = async () => ({
+      currentVersion: VERSION,
+      updateAvailable: false,
+    });
+    ego.listProfiles = async () => ({
+      profiles: listProfiles().map(({ id, name, isDefault }) => ({
+        id,
+        name,
+        isDefault,
+      })),
+    });
+    ego.useTaskSpace = (id) => {
+      if (typeof id !== "number" || !Number.isInteger(id) || id < 0) {
+        throw typeError("useTaskSpace requires a numeric task-space id");
+      }
+      this.#selectedId = id;
+      return id;
+    };
+    ego.listTaskSpaces = async () => this.#listTaskSpaces();
+    ego.createTaskSpace = (name, profileId) =>
+      this.#createTaskSpace(name, profileId);
+    ego.claimTaskSpace = (id, name) => this.#claimTaskSpace(id, name);
+    ego.closeTaskSpace = () => this.#withSelected(({ runtime, space }) =>
+      this.#closeTaskSpace(runtime, space),
+    );
+    ego.completeTaskSpace = () => this.#withSelected(({ runtime, space }) =>
+      this.#completeTaskSpace(runtime, space),
+    );
+    ego.handOffTaskSpace = () =>
+      this.#withSelected(({ runtime, space }) =>
+        this.#setOwnership(runtime, space, "agentDelegatedToUser", "handed off to the user"),
+      );
+    ego.takeOverTaskSpace = () =>
+      this.#withSelected(({ runtime, space }) =>
+        this.#setOwnership(runtime, space, "agent", "taken over by the agent"),
+      );
+    ego.setAgentTaskState = (state) =>
+      this.#withSelected(({ runtime, space }) => {
+        if (typeof state !== "string") {
+          throw typeError("setAgentTaskState requires a string");
+        }
+        if (space.ownership !== "agent") return controlError();
+        return `${space.id} state updated.`;
+      });
+    ego.animationHighlightMouseToPosition = (x, y) =>
+      this.#withSelected(({ space }) => {
+        if (typeof x !== "number" || typeof y !== "number") {
+          throw typeError(
+            "animationHighlightMouseToPosition requires numeric coordinates",
+          );
+        }
+        if (space.ownership !== "agent") return controlError();
+        return `${space.id} mouse highlight shown.`;
+      });
+    ego.createTab = (url) => this.#createTab(url);
+    ego.listTabs = () => this.#withSelected(({ runtime, space }) =>
+      this.#listTabs(runtime, space),
+    );
+    ego.snapshot = (options) => this.#snapshot(options ?? {});
+    ego.sendCDPMessage = (message) => this.#sendCDPMessage(message);
+  }
+
+  async #withSelected(operation) {
+    const context = await this.#resolveSelected();
+    if (context.error) return context;
+    return operation(context);
+  }
+
+  async #resolveSelected() {
+    if (this.#selectedId === null) {
+      return {
+        error: egoError("Task space not selected", EGO_CODES.TASK_SPACE_NOT_SELECTED),
+      };
+    }
+    for (const runtime of this.#runtimes.values()) {
+      const space = runtime.store.byId(this.#selectedId);
+      if (space) return { runtime, space };
+    }
+    const selectedId = this.#selectedId;
+    for (const profile of listProfiles()) {
+      const store = new SpaceStore(profile);
+      const space = store.byId(selectedId);
+      if (!space) continue;
+      const runtime = await this.#runtime(profile.id);
+      const live = runtime.store.byId(selectedId);
+      if (!live) break;
+      return { runtime, space: live };
+    }
+    return {
+      error: egoError(
+        `Task space not found: ${selectedId}`,
+        EGO_CODES.TASK_SPACE_NOT_FOUND,
+      ),
+    };
+  }
+
+  async #listTaskSpaces() {
+    const taskSpaces = [];
+    for (const profile of listProfiles()) {
+      for (const space of new SpaceStore(profile).list()) {
+        taskSpaces.push({
+          taskId: space.name,
+          id: space.id,
+          name: space.name,
+          createdBy: space.createdBy || "agent",
+          ownership: space.ownership || "agent",
+          profileId: profile.id,
+          profileName: profile.name,
+          recentTabTitles: [],
+        });
+      }
+    }
+    taskSpaces.sort((left, right) => left.id - right.id);
+    const running = [...this.#runtimes.values()];
+    for (const runtime of running) {
+      const live = new Map();
+      for (const space of runtime.store.list()) {
+        const targets = await listContextTargets(
+          runtime.internalCdp,
+          space.contextId,
+        );
+        live.set(space.id, targets.map((target) => target.title).filter(Boolean));
+      }
+      for (const space of taskSpaces) {
+        if (space.profileId !== runtime.profile.id) continue;
+        const titles = live.get(space.id);
+        if (titles?.length) space.recentTabTitles = titles;
+      }
+    }
+    return { taskSpaces };
+  }
+
+  async #createTaskSpace(name, profileId) {
+    if (typeof name !== "string" || name.length === 0) {
+      throw typeError("createTaskSpace requires a non-empty name");
+    }
+    if (profileId !== undefined && typeof profileId !== "string") {
+      throw typeError("createTaskSpace profileId must be a string");
+    }
+    let runtime;
+    try {
+      runtime = await this.#runtime(profileId === undefined ? undefined : profileId);
+    } catch (error) {
+      if (error?.error_code === EGO_CODES.PROFILE_NOT_FOUND) {
+        return egoError("Profile not found", EGO_CODES.PROFILE_NOT_FOUND);
+      }
+      if (error instanceof TypeError) throw error;
+      return egoError(
+        error?.message || "No active browser",
+        EGO_CODES.BROWSER_UNAVAILABLE,
+      );
+    }
+    const space = await createSpace(
+      runtime.internalCdp,
+      runtime.store,
+      name,
+    );
+    this.#selectedId = space.id;
+    return { taskId: space.name, id: space.id, name: space.name };
+  }
+
+  async #claimTaskSpace(id, name) {
+    if (typeof id !== "number" || !Number.isInteger(id)) {
+      throw typeError("claimTaskSpace requires a numeric task-space id");
+    }
+    if (name !== undefined && typeof name !== "string") {
+      throw typeError("claimTaskSpace name must be a string");
+    }
+    for (const profile of listProfiles()) {
+      if (!new SpaceStore(profile).byId(id)) continue;
+      const runtime = await this.#runtime(profile.id);
+      const found = runtime.store.byId(id);
+      if (!found) break;
+      const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, found);
+      const updated = runtime.store.update(live.id, {
+        ownership: "agent",
+        ...(name ? { name } : {}),
+      });
+      await runtime.store.save();
+      return { taskId: updated.name, id: updated.id, name: updated.name };
+    }
+    return egoError(
+      `Task space not found: ${id}`,
+      EGO_CODES.TASK_SPACE_NOT_FOUND,
+    );
+  }
+
+  async #closeTaskSpace(runtime, space) {
+    await closeSpace(runtime.internalCdp, runtime.store, space);
+    this.#activeTargets.delete(space.id);
+    if (this.#selectedId === space.id) this.#selectedId = null;
+    return `${space.id} task space closed.`;
+  }
+
+  async #completeTaskSpace(runtime, space) {
+    runtime.store.update(space.id, { ownership: "user" });
+    await runtime.store.save();
+    return `${space.id} task space completed.`;
+  }
+
+  async #setOwnership(runtime, space, ownership, verb) {
+    const updated = runtime.store.update(space.id, { ownership });
+    await runtime.store.save();
+    return `${updated.id} has been ${verb}.`;
+  }
+
+  async #createTab(url) {
+    if (typeof url !== "string") {
+      throw typeError("createTab requires a url string");
+    }
+    const selected = await this.#resolveSelected();
+    if (selected.error) return selected;
+    const { runtime, space } = selected;
+    if (space.ownership !== "agent") return controlError();
+    const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, space);
+    const { targetId } = await runtime.internalCdp.send("Target.createTarget", {
+      url,
+      browserContextId: live.contextId,
+      background: false,
+    });
+    if (!targetId) {
+      return egoError("createTab failed", EGO_CODES.OPERATION_FAILED);
+    }
+    this.#activeTargets.set(live.id, targetId);
+    this.#targetContexts.set(targetId, live.contextId);
+    runtime.store.update(live.id, { activeTargetId: targetId });
+    await runtime.store.save();
+    return { targetId, url, title: "", active: true };
+  }
+
+  async #listTabs(runtime, space) {
+    if (space.ownership !== "agent") return controlError();
+    const targets = await listContextTargets(runtime.internalCdp, space.contextId);
+    const activeId = this.#activeTarget(space, targets);
+    return {
+      tabs: targets.map((target, index) => ({
+        index,
+        targetId: target.targetId,
+        url: target.url,
+        title: target.title || "",
+        active: target.targetId === activeId,
+      })),
+    };
+  }
+
+  #activeTarget(space, targets) {
+    const remembered = this.#activeTargets.get(space.id) || space.activeTargetId;
+    if (remembered && targets.some((target) => target.targetId === remembered)) {
+      return remembered;
+    }
+    return targets[0]?.targetId || null;
+  }
+
+  async #snapshot(options) {
+    const selected = await this.#resolveSelected();
+    if (selected.error) {
+      throw Object.assign(new Error(selected.error.error), {
+        error_code: selected.error.error_code,
+      });
+    }
+    const { runtime, space } = selected;
+    if (space.ownership !== "agent") {
+      throw Object.assign(new Error("manual_takeover"), {
+        error_code: EGO_CODES.TASK_SPACE_USER_IN_CONTROL,
+      });
+    }
+    if (isFastProbe(options.maxResultLength)) {
+      return { content: "root\n", refs: [] };
+    }
+    const targets = await listContextTargets(runtime.internalCdp, space.contextId);
+    const targetId = this.#activeTarget(space, targets);
+    if (!targetId) {
+      throw Object.assign(new Error("no web contents in this task space"), {
+        error_code: EGO_CODES.WEB_CONTENTS_UNAVAILABLE,
+      });
+    }
+    try {
+      const collected = await collectAccessibility(runtime.internalCdp, targetId);
+      try {
+        const scope = options.scope || "full_page";
+        const viewport = scope === "only_within_viewport";
+        const result = buildSnapshot(
+          collected,
+          { scope, root: options.root },
+          {
+            ...options,
+            filter: viewport,
+            visibleBySession: viewport
+              ? await collectViewportVisibility(runtime.internalCdp, collected)
+              : new Map(),
+            filterableFrames: viewport ? filterableFrames(collected) : new Set(),
+          },
+        );
+        if (
+          Number.isFinite(options.maxResultLength) &&
+          options.maxResultLength > 0
+        ) {
+          result.content = result.content.slice(0, options.maxResultLength);
+        }
+        return result;
+      } finally {
+        for (const sessionId of collected.attached) {
+          await runtime.internalCdp.detach(sessionId);
+        }
+      }
+    } catch (error) {
+      throw Object.assign(new Error(error?.message || "snapshot failed"), {
+        error_code: EGO_CODES.SNAPSHOT_FAILED,
+        cause: error,
+      });
+    }
+  }
+
+  #sendCDPMessage(message) {
+    if (typeof message !== "string") {
+      throw typeError("sendCDPMessage requires a JSON string");
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(message);
+    } catch {
+      throw typeError("sendCDPMessage requires a JSON-encoded message");
+    }
+    const sendError = (code) => {
+      const callback = this.#ego?.onSendCDPMessageError;
+      if (typeof callback === "function") {
+        queueMicrotask(() => {
+          try {
+            callback(message, code);
+          } catch (error) {
+            console.error("[ego-linux] onSendCDPMessageError failed:", error);
+          }
+        });
+      }
+    };
+    const selected = this.#selectedSpaceSync();
+    if (!selected) {
+      sendError(EGO_CODES.TASK_SPACE_NOT_SELECTED);
+      return;
+    }
+    if (selected.space.ownership !== "agent") {
+      sendError(EGO_CODES.TASK_SPACE_USER_IN_CONTROL);
+      return;
+    }
+    if (selected.runtime.public.closed) {
+      throw Object.assign(new Error("CDP channel is not connected"), {
+        error_code: EGO_CODES.CDP_CHANNEL_UNAVAILABLE,
+      });
+    }
+    if (parsed.method === "Target.activateTarget" && parsed.params?.targetId) {
+      const owner = this.#spaceForTarget(parsed.params.targetId);
+      if (owner) {
+        this.#activeTargets.set(owner.space.id, parsed.params.targetId);
+        owner.runtime.store.update(owner.space.id, {
+          activeTargetId: parsed.params.targetId,
+        });
+      }
+    }
+    try {
+      selected.runtime.public.forward(message);
+    } catch (error) {
+      throw Object.assign(new Error(error?.message || "CDP send failed"), {
+        error_code: EGO_CODES.CDP_SEND_FAILED,
+      });
+    }
+  }
+
+  #selectedSpaceSync() {
+    if (this.#selectedId === null) return null;
+    for (const runtime of this.#runtimes.values()) {
+      const space = runtime.store.byId(this.#selectedId);
+      if (space) return { runtime, space };
+    }
+    return null;
+  }
+}
+
+export async function installEgoLinuxBridge(options = {}) {
+  const bridge = new EgoLinuxBridge(options);
+  await bridge.install(options.target || globalThis);
+  return bridge;
+}
+
+export { createProfile, importChromeProfile, listProfiles, resolveProfile };
