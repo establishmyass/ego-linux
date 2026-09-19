@@ -40,7 +40,7 @@ import {
   syncCookies,
 } from "./spaces.js";
 
-export const VERSION = "0.5.0";
+export const VERSION = "0.6.0";
 
 export const EGO_CODES = Object.freeze({
   BROWSER_UNAVAILABLE: "EGO_BROWSER_UNAVAILABLE",
@@ -329,13 +329,17 @@ export class EgoLinuxBridge {
           "Runtime.evaluate",
           {
             expression:
-              "(() => { try { return Object.entries(localStorage) } catch { return null } })()",
+              "(() => { try { return { local: Object.entries(localStorage), session: Object.entries(sessionStorage) } } catch { return null } })()",
             returnByValue: true,
           },
           sessionId,
         );
-        if (Array.isArray(result?.value)) {
-          runtime.store.recordStorage(space.id, origin, result.value);
+        const value = result?.value;
+        if (Array.isArray(value?.local)) {
+          runtime.store.recordStorage(space.id, origin, value.local);
+        }
+        if (Array.isArray(value?.session)) {
+          runtime.store.recordSession(space.id, target.targetId, value.session);
         }
       } catch {
         // A tab that navigated mid-read, or one without storage access, is skipped.

@@ -114,15 +114,22 @@ test(
         const session = await cdp.attach(pageB.targetId);
         await cdp.send(
           "Runtime.evaluate",
-          { expression: "localStorage.setItem('token', 'tok-123')" },
+          {
+            expression:
+              "localStorage.setItem('token', 'tok-123'); sessionStorage.setItem('sess', 's-1');",
+          },
           session,
         );
         await cdp.detach(session);
         await bridge.ego.snapshot({ scope: "full_page" });
-        const storage = new SpaceStore(
+        const record = new SpaceStore(
           listProfiles().find((profile) => profile.id === profileId),
-        ).byId(task.id).storage;
-        assert.equal(storage?.[base]?.token, "tok-123", JSON.stringify(storage));
+        ).byId(task.id);
+        assert.equal(record.storage?.[base]?.token, "tok-123", JSON.stringify(record.storage));
+        assert.equal(
+          record.tabs.find((tab) => tab.url.includes("/page-b"))?.session?.sess,
+          "s-1",
+        );
       });
 
       await t.test("a restarted browser reopens the Space's tabs", async () => {
@@ -157,20 +164,24 @@ test(
         ).find((target) => target.url.includes("/page-b"));
         assert.ok(restored, "page-b was restored");
         const session = await afterRestart.attach(restored.targetId);
-        let token = null;
-        for (let attempt = 0; attempt < 50 && token !== "tok-123"; attempt += 1) {
+        let restoredStorage = {};
+        for (let attempt = 0; attempt < 50; attempt += 1) {
           const { result } = await afterRestart.send(
             "Runtime.evaluate",
-            { expression: "localStorage.getItem('token')", returnByValue: true },
+            {
+              expression:
+                "({token: localStorage.getItem('token'), sess: sessionStorage.getItem('sess')})",
+              returnByValue: true,
+            },
             session,
           );
-          token = result?.value ?? null;
-          if (token !== "tok-123") {
-            await new Promise((done) => setTimeout(done, 200));
-          }
+          restoredStorage = result?.value ?? {};
+          if (restoredStorage.token === "tok-123" && restoredStorage.sess === "s-1") break;
+          await new Promise((done) => setTimeout(done, 200));
         }
         await afterRestart.detach(session);
-        assert.equal(token, "tok-123");
+        assert.equal(restoredStorage.token, "tok-123");
+        assert.equal(restoredStorage.sess, "s-1");
       });
 
       await t.test("user control pauses and resumes the agent", async () => {

@@ -2,7 +2,7 @@
 name: ego-browser-linux
 description: Browser automation on Linux through ego-browser (ego-lite) and a real local Chromium. Use when a task needs to open or drive websites, fill forms, click through logged-in sessions, extract page data, take screenshots, test or dogfood a web app, or verify what a page actually shows. Runs on this machine, inherits the user's imported logins, and leaves the browser running between invocations.
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
   date: "2026-09-18"
 ---
 
@@ -52,9 +52,9 @@ for signatures and uncommon options.
   the current jar into every Space. A login you make inside a Space stays there
   and never flows back into the user's profile.
 - A browser restart does not erase a Space: `stop` records the tab URLs, and the
-  next run reopens them and merges cookies again. Page storage inside those tabs
-  is gone — reload and re-login with `import-chrome`/`sync` if a site depended
-  on it.
+  next run reopens them and merges cookies again. Each tab's localStorage (by
+  origin) and sessionStorage (per tab) are captured and re-seeded before the
+  page boots; IndexedDB is not covered.
 - SPA logins that live in localStorage need the opt-in seeding:
   `ego-browser nodejs --sync-storage …` (or `EGO_LINUX_SYNC_STORAGE=1`) copies
   the profile's localStorage for an origin into a new tab before the page boots.

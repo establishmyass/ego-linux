@@ -108,17 +108,44 @@ export class SpaceStore {
   recordTabs(id, targets) {
     const space = this.#state.spaces.find((entry) => entry.id === Number(id));
     if (!space) return;
+    const previousSession = new Map(
+      (space.tabs || []).map((tab) => [tab.targetId, tab.session]),
+    );
     const tabs = targets
       .filter((target) => typeof target?.url === "string" && target.url.length > 0)
       .map((target) => ({
         targetId: target.targetId,
         url: target.url,
         title: target.title || "",
+        ...(previousSession.get(target.targetId)
+          ? { session: previousSession.get(target.targetId) }
+          : {}),
       }));
     const previous = JSON.stringify(space.tabs || []);
     if (previous === JSON.stringify(tabs)) return;
     space.tabs = tabs;
     this.#dirty = true;
+  }
+
+  /** sessionStorage is per tab, so it lives on the tab record, not per origin. */
+  recordSession(id, targetId, entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return false;
+    const space = this.#state.spaces.find((entry) => entry.id === Number(id));
+    const tab = space?.tabs?.find((entry) => entry.targetId === targetId);
+    if (!tab) return false;
+    const clean = {};
+    for (const entry of entries) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const [key, value] = entry;
+      if (typeof key !== "string" || typeof value !== "string") continue;
+      if (key.length > 512 || value.length > MAX_STORAGE_VALUE) continue;
+      clean[key] = value;
+    }
+    if (Object.keys(clean).length === 0) return false;
+    if (JSON.stringify(tab.session || {}) === JSON.stringify(clean)) return false;
+    tab.session = clean;
+    this.#dirty = true;
+    return true;
   }
 
   get dirty() {
@@ -241,7 +268,19 @@ function isSpace(space) {
 
 function sanitize(space) {
   const tabs = Array.isArray(space.tabs)
-    ? space.tabs.filter((tab) => typeof tab?.url === "string" && tab.url.length > 0)
+    ? space.tabs
+        .filter((tab) => typeof tab?.url === "string" && tab.url.length > 0)
+        .map((tab) => {
+          const session = {};
+          if (tab.session && typeof tab.session === "object") {
+            for (const [key, value] of Object.entries(tab.session)) {
+              if (typeof value === "string" && value.length <= MAX_STORAGE_VALUE) {
+                session[key] = value;
+              }
+            }
+          }
+          return Object.keys(session).length > 0 ? { ...tab, session } : { ...tab, session: undefined };
+        })
     : [];
   const storage = {};
   if (space.storage && typeof space.storage === "object") {
@@ -367,13 +406,33 @@ async function restoreTabs(internalCdp, contextId, space) {
   const tabs = [];
   for (const tab of recorded) {
     try {
+      const origin = storageOrigin(tab.url);
+      const local = origin ? space.storage?.[origin] : null;
+      const session = tab.session;
+      const hasStorage =
+        (local && Object.keys(local).length > 0) ||
+        (session && Object.keys(session).length > 0);
       const { targetId } = await internalCdp.send("Target.createTarget", {
-        url: tab.url,
+        url: hasStorage ? "about:blank" : tab.url,
         browserContextId: contextId,
       });
-      tabs.push({ targetId, url: tab.url, title: tab.title || "" });
+      tabs.push({
+        targetId,
+        url: tab.url,
+        title: tab.title || "",
+        ...(session ? { session } : {}),
+      });
       if (tab.targetId === previousActive) activeTargetId = targetId;
-      await applyStorageToTab(internalCdp, targetId, tab.url, space);
+      if (hasStorage) {
+        await primeTabStorage(
+          internalCdp,
+          targetId,
+          tab.url,
+          origin,
+          local,
+          session,
+        ).catch(() => {});
+      }
     } catch {
       // Internal or now-invalid URLs are skipped; the rest still restore.
     }
@@ -473,101 +532,57 @@ export async function readOriginStorage(internalCdp, targetId, origin) {
  * The bootstrap is registered on the new document and only applies when the
  * document's origin matches, so the navigation itself is the only load.
  */
+function cappedEntries(entries) {
+  const data = {};
+  for (const [key, value] of Object.entries(entries || {})) {
+    if (typeof value !== "string" || value.length > MAX_STORAGE_VALUE) continue;
+    data[key] = value;
+  }
+  return data;
+}
+
+function storageBootstrapSource(origin, local, session) {
+  return `(() => {
+    try {
+      if (location.origin !== ${JSON.stringify(origin)}) return;
+      const local = ${JSON.stringify(local)};
+      const session = ${JSON.stringify(session)};
+      for (const [key, value] of Object.entries(local)) {
+        if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
+      }
+      for (const [key, value] of Object.entries(session)) {
+        if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, value);
+      }
+    } catch {}
+  })()`;
+}
+
 export async function primeTabStorage(
   internalCdp,
   targetId,
   url,
   origin,
   entries,
+  sessionEntries = {},
 ) {
-  if (!origin || !entries) return false;
-  const data = {};
-  for (const [key, value] of Object.entries(entries)) {
-    if (typeof value !== "string" || value.length > MAX_STORAGE_VALUE) continue;
-    data[key] = value;
+  if (!origin) return false;
+  const data = cappedEntries(entries);
+  const session = cappedEntries(sessionEntries);
+  if (Object.keys(data).length === 0 && Object.keys(session).length === 0) {
+    return false;
   }
-  if (Object.keys(data).length === 0) return false;
   let sessionId;
   try {
     sessionId = await internalCdp.attach(targetId);
     // Chromium only installs new-document scripts while the Page domain is on.
     await internalCdp.send("Page.enable", {}, sessionId).catch(() => {});
-    const source = `(() => {
-      try {
-        if (location.origin !== ${JSON.stringify(origin)}) return;
-        const data = ${JSON.stringify(data)};
-        for (const [key, value] of Object.entries(data)) {
-          if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
-        }
-      } catch {}
-    })()`;
+    const source = storageBootstrapSource(origin, data, session);
     await internalCdp.send(
       "Page.addScriptToEvaluateOnNewDocument",
       { source },
       sessionId,
     );
     await navigateAndWait(internalCdp, sessionId, url);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (sessionId) await internalCdp.detach(sessionId);
-  }
-}
-
-/** Poll until the document exists locally, so localStorage is addressable. */
-async function waitForDocument(internalCdp, sessionId, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const { result } = await internalCdp.send(
-        "Runtime.evaluate",
-        { expression: "document.readyState", returnByValue: true },
-        sessionId,
-      );
-      if (result?.value && result.value !== "loading") return true;
-    } catch {
-      // The frame is still swapping; retry until the deadline.
-    }
-    await new Promise((done) => setTimeout(done, 100));
-  }
-  return false;
-}
-
-/**
- * Re-seed a restored tab with its recorded localStorage. Browser contexts are
- * not durable, so the values come from the Space registry; the tab must finish
- * loading before storage is addressable, and a reload is needed when the app
- * already booted without them.
- */
-async function applyStorageToTab(internalCdp, targetId, url, space) {
-  const origin = storageOrigin(url);
-  const entries = origin ? space.storage?.[origin] : null;
-  if (!entries || Object.keys(entries).length === 0) return false;
-  let sessionId;
-  try {
-    sessionId = await internalCdp.attach(targetId);
-    await waitForDocument(internalCdp, sessionId, STORAGE_READY_TIMEOUT_MS);
-    const expression = `(() => {
-      const data = ${JSON.stringify(entries)};
-      let changed = 0;
-      for (const [key, value] of Object.entries(data)) {
-        if (localStorage.getItem(key) === null) {
-          localStorage.setItem(key, value);
-          changed++;
-        }
-      }
-      return changed;
-    })()`;
-    const { result } = await internalCdp.send(
-      "Runtime.evaluate",
-      { expression, returnByValue: true },
-      sessionId,
-    );
-    if (Number(result?.value) > 0) {
-      await internalCdp.send("Page.reload", {}, sessionId).catch(() => {});
-      await waitForDocument(internalCdp, sessionId, STORAGE_READY_TIMEOUT_MS);
-    }
     return true;
   } catch {
     return false;

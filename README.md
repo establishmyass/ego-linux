@@ -142,11 +142,13 @@ EGO_LINUX_HEADLESS=1 npm run e2e
   login the user made afterwards still reaches it. Cookies already inside the
   Space always win; nothing is copied back into the profile.
 - **Spaces survive a browser restart.** Every snapshot records the active tab's
-  localStorage and `stop` records every tab's, plus the tab URLs; when the next
-  run reopens the Space, its tabs, active tab and per-origin localStorage come
-  back (a reload is applied when the app already booted without them). The
-  snapshot is capped at 50 origins, 200 entries per origin and 4 KB per value,
-  and IndexedDB/sessionStorage are not covered.
+  localStorage and sessionStorage and `stop` records every tab's, plus the tab
+  URLs; when the next run reopens the Space, its tabs, active tab and storage
+  come back through a bootstrap script that runs before the page's own scripts,
+  so no reload is needed. localStorage is kept per origin, sessionStorage per
+  tab; the snapshot is capped at 50 origins, 200 entries per origin and 4 KB per
+  value. IndexedDB is not covered: dumping and replaying arbitrary structured
+  clones is a different feature with a much worse size profile.
 - **Form state is in the snapshot.** Textboxes, comboboxes, sliders and
   checkboxes print `value=` / `checked=` metadata, so reading a filled form
   does not cost an extra `page.evaluate()`. Chromium masks password values.
@@ -167,7 +169,7 @@ EGO_LINUX_HEADLESS=1 npm run e2e
 
 `npm test` runs unit tests over the snapshot renderer, a real-Chromium smoke
 test, and an integration suite covering cookie seeding and late sync,
-localStorage capture and opt-in seeding, per-Space CDP scoping, Space restore
+localStorage/sessionStorage capture and opt-in seeding, per-Space CDP scoping, Space restore
 after a browser restart, and user-control handoff/takeover (the browser-backed
 tests skip when Chromium or the SDK bundle is missing).
 
@@ -210,7 +212,7 @@ collide or leak between them.
 ## Limitations
 
 - Browser contexts are not durable: a restored Space brings back cookie state,
-  tab URLs and a localStorage snapshot, but not IndexedDB or sessionStorage.
+  tab URLs, localStorage and sessionStorage, but not IndexedDB.
 - Only cookies sync from the profile into a Space by default. localStorage
   seeding needs `--sync-storage`, because reading it loads the origin in the
   profile context (with that site's real side effects).
