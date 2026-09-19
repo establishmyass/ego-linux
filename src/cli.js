@@ -134,10 +134,20 @@ async function runNodejs(args) {
   const profile = resolveProfile(flags.profile);
   const instanceKey = bridge.instanceKey(flags.profile);
   if (instanceKey) {
+    // Node 22 keeps its own `ppid` data property and ignores both assignment
+    // and a plain defineProperty (verified on 22.23 and 26.8). Deleting the
+    // own property first makes the override stick on every supported Node.
+    try {
+      delete process.ppid;
+    } catch {
+      // Non-configurable on some future Node; the defineProperty below fails
+      // loudly instead of silently reading the wrong instance id.
+    }
     Object.defineProperty(process, "ppid", {
       value: instanceKey,
       configurable: true,
       enumerable: true,
+      writable: true,
     });
   }
   if (!process.env.EGO_BROWSER_STATE_DIR) {
