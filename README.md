@@ -167,6 +167,15 @@ EGO_LINUX_HEADLESS=1 npm run e2e
   (USB/serial/HID/Bluetooth) have no CDP setter and are reported when asked for.
   Detecting a prompt (or a manual takeover) is not possible over CDP at all —
   that is what `handoff`/`takeover` and this policy are for.
+- **Page labels survive CLI runs.** The harness scopes its page ledger to a
+  browser instance derived from `process.ppid` (macOS's long-lived launcher);
+  the CLI points that at the Chromium instance instead, so
+  `taskSpace("name")` in a later run resolves the same `p1` and its tab, while a
+  browser restart starts a fresh ledger as it should.
+- **The Space registry survives concurrent writers.** Writes merge with the
+  on-disk file (foreign Spaces are adopted, ours win, deleted ids are
+  tombstoned) and ids are allocated against the on-disk allocator, so two
+  agents creating Spaces at the same moment keep both.
 - **Raw CDP is scoped to the selected Space.** Session commands must belong to
   it, `Target.createTarget` gets its browser context injected,
   `Target.getTargets` and target lifecycle events are filtered to it,

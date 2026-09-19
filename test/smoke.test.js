@@ -74,6 +74,63 @@ test(
   },
 );
 
+test(
+  "a Space and its page labels survive across CLI runs",
+  {
+    timeout: 180_000,
+    skip:
+      !hasChromium || !sdkPath
+        ? "needs Chromium and a built ego-browser SDK bundle"
+        : false,
+  },
+  async () => {
+    const home = await mkdtemp(join(tmpdir(), "ego-linux-reuse-"));
+    const server = createServer((request, response) => {
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end("<!doctype html><h1>Reuse</h1>");
+    });
+    await new Promise((done) => server.listen(0, "127.0.0.1", done));
+    const { port } = server.address();
+    try {
+      const first = await runCli(
+        home,
+        `
+        const task = await taskSpace("reuse");
+        const page = task.page("p1");
+        await page.goto("http://127.0.0.1:${port}/", { timeout: 30000 });
+        console.log("FIRST " + (await page.url()));
+        `,
+      );
+      assert.match(first, /FIRST http:\/\/127\.0\.0\.1:/, first);
+
+      // A second process must resolve the same p1 and its tab, which only works
+      // when the harness's browser-instance id matches.
+      const second = await runCli(
+        home,
+        `
+        const task = await taskSpace("reuse");
+        const page = task.page("p1");
+        const tree = await page.snapshot({ scope: "full_page" });
+        console.log("SECOND " + (await page.url()) + " " + tree.includes("Reuse"));
+        await completeTaskSpace("reuse", { keep: false });
+        `,
+      );
+      assert.match(second, /SECOND http:\/\/127\.0\.0\.1:\d+\/ true/, second);
+    } finally {
+      await new Promise((done) => server.close(done));
+      await runCli(home, "", "stop").catch(() => {});
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        try {
+          await rm(home, { recursive: true, force: true });
+          break;
+        } catch {
+          await new Promise((done) => setTimeout(done, 200));
+        }
+      }
+    }
+  },
+);
+
 function runCli(home, script, command = "nodejs") {
   return new Promise((resolvePromise, reject) => {
     const args =

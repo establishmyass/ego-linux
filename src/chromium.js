@@ -149,6 +149,20 @@ export function resolveProfile(profileId) {
   return profiles.find((profile) => profile.isDefault) || profiles[0];
 }
 
+/**
+ * Identity of the running browser instance, taken from its DevTools endpoint.
+ * The harness scopes its page ledger to a browser instance; on macOS the
+ * launcher's pid plays that role, here the Chromium instance does, so a reused
+ * Space keeps its page labels while that browser lives and resets on restart.
+ */
+export function browserInstanceKey(profileId) {
+  const profile = resolveProfile(profileId);
+  const url = devtoolsWsUrl(profile);
+  if (!url) return null;
+  const match = /\/devtools\/browser\/([^/]+)/.exec(url);
+  return match ? match[1] : url;
+}
+
 export function chromiumBinary() {
   const configured = process.env.EGO_LINUX_CHROMIUM;
   if (configured) {

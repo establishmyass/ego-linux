@@ -2,7 +2,7 @@
 name: ego-browser-linux
 description: Browser automation on Linux through ego-browser (ego-lite) and a real local Chromium. Use when a task needs to open or drive websites, fill forms, click through logged-in sessions, extract page data, take screenshots, test or dogfood a web app, or verify what a page actually shows. Runs on this machine, inherits the user's imported logins, and leaves the browser running between invocations.
 metadata:
-  version: "0.9.0"
+  version: "0.9.1"
   date: "2026-09-18"
 ---
 

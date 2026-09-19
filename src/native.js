@@ -42,7 +42,7 @@ import {
   syncCookies,
 } from "./spaces.js";
 
-export const VERSION = "0.9.0";
+export const VERSION = "0.9.1";
 
 export const EGO_CODES = Object.freeze({
   BROWSER_UNAVAILABLE: "EGO_BROWSER_UNAVAILABLE",

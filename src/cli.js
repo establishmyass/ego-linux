@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { installEgoLinuxBridge, VERSION } from "./native.js";
 import {
+  browserInstanceKey,
   chromiumBinary,
   closeBrowser,
   createProfile,
@@ -123,6 +124,18 @@ async function runNodejs(args) {
     syncStorage: flags.syncStorage,
     permissions: flags.permissions,
   });
+  // The harness scopes its page ledger to a browser instance derived from
+  // process.ppid, which assumes macOS's long-lived launcher. Point that at the
+  // Chromium instance instead: a reused Space keeps its page labels while the
+  // browser lives and starts fresh when the browser restarts.
+  const instanceKey = browserInstanceKey(flags.profile);
+  if (instanceKey) {
+    Object.defineProperty(process, "ppid", {
+      value: instanceKey,
+      configurable: true,
+      enumerable: true,
+    });
+  }
   const sdk = await import(pathToFileURL(sdkPath).href);
   let code = 0;
   try {
