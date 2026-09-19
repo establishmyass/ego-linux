@@ -10,7 +10,7 @@
  * The shape mirrors `PageLedgerStore`'s own output; if the harness ever
  * rejects it (`validateLedger`), it simply resets the ledger as before.
  */
-import { renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -22,6 +22,24 @@ export function harnessStateDir() {
     process.env.EGO_BROWSER_STATE_DIR ||
     join(homedir(), ".ego-browser", "state")
   );
+}
+
+/**
+ * Browser instance the harness ledger currently belongs to, or null when there
+ * is no readable ledger. A mismatch (or a missing file) means the labels point
+ * at pages this browser no longer has.
+ */
+export function ledgerInstanceKey(spaceId) {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(join(harnessStateDir(), `space-${spaceId}.json`), "utf8"),
+    );
+    return typeof parsed?.browserInstanceId === "string"
+      ? parsed.browserInstanceId
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export function adoptSpaceLedger({ spaceId, instanceKey, tabs = [] }) {
