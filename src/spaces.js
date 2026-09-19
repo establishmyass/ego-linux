@@ -8,8 +8,8 @@
  * the same live contexts — and a user-run `ego-browser handoff` can change
  * ownership while an agent is still holding them.
  *
- * ponytail: registry writes are last-writer-wins with an id retry; a real lock
- * only matters if many agents create Spaces at the exact same moment.
+ * Writes merge with the on-disk registry (foreign Spaces are adopted, ours win)
+ * so two agents creating Spaces at the same time do not drop each other's.
  */
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { rename, writeFile } from "node:fs/promises";
@@ -32,6 +32,8 @@ export class SpaceStore {
   #mtimeMs = 0;
   #checkedAt = 0;
   #dirty = false;
+  // Ids this process deleted; the merge must never adopt them back from disk.
+  #removed = new Set();
 
   constructor(profile) {
     this.#profile = profile;
@@ -60,8 +62,13 @@ export class SpaceStore {
     return space ? { ...space } : null;
   }
 
-  /** Reserve an id, then add the Space. Ids never repeat inside one profile. */
+  /**
+   * Reserve an id, then add the Space. The on-disk allocator is folded in first
+   * so two processes that both loaded an older registry do not pick the same
+   * id; the remaining read-to-write window is one add() wide.
+   */
   add(space) {
+    this.#state.nextId = Math.max(this.#state.nextId, loadState(this.#path).nextId);
     const id = this.#state.nextId++;
     const record = { id, ...space };
     this.#state.spaces.push(record);
@@ -82,7 +89,10 @@ export class SpaceStore {
     this.#state.spaces = this.#state.spaces.filter(
       (entry) => entry.id !== numeric,
     );
-    if (this.#state.spaces.length !== before) this.#dirty = true;
+    if (this.#state.spaces.length !== before) {
+      this.#removed.add(numeric);
+      this.#dirty = true;
+    }
     return this.#state.spaces.length !== before;
   }
 
@@ -99,6 +109,7 @@ export class SpaceStore {
     const mtimeMs = mtimeOf(this.#path);
     if (ttl > 0 && mtimeMs === this.#mtimeMs) return false;
     this.#state = loadState(this.#path);
+    this.#dropRemoved();
     this.#mtimeMs = mtimeMs;
     this.#dirty = false;
     return true;
@@ -200,7 +211,7 @@ export class SpaceStore {
 
   async save() {
     const temp = `${this.#path}.${process.pid}.tmp`;
-    await writeFile(temp, `${JSON.stringify(this.#state, null, 2)}\n`);
+    await writeFile(temp, `${JSON.stringify(this.#merge(), null, 2)}\n`);
     await rename(temp, this.#path);
     this.#afterWrite();
     return this;
@@ -211,13 +222,38 @@ export class SpaceStore {
     if (!this.#dirty) return this;
     const temp = `${this.#path}.${process.pid}.exit.tmp`;
     try {
-      writeFileSync(temp, `${JSON.stringify(this.#state, null, 2)}\n`);
+      writeFileSync(temp, `${JSON.stringify(this.#merge(), null, 2)}\n`);
       renameSync(temp, this.#path);
       this.#afterWrite();
     } catch {
       // A failed flush must never mask the real exit path.
     }
     return this;
+  }
+
+  /**
+   * Fold the current file into ours before writing: another process may have
+   * created Spaces since this store loaded, and its entries must survive our
+   * write. Ours win for ids we know; nextId never goes backwards.
+   */
+  #merge() {
+    const disk = loadState(this.#path);
+    const byId = new Map(
+      disk.spaces
+        .filter((space) => !this.#removed.has(space.id))
+        .map((space) => [space.id, space]),
+    );
+    for (const space of this.#state.spaces) byId.set(space.id, space);
+    this.#state.spaces = [...byId.values()].sort((left, right) => left.id - right.id);
+    this.#state.nextId = Math.max(this.#state.nextId, disk.nextId);
+    return this.#state;
+  }
+
+  #dropRemoved() {
+    if (this.#removed.size === 0) return;
+    this.#state.spaces = this.#state.spaces.filter(
+      (space) => !this.#removed.has(space.id),
+    );
   }
 
   #afterWrite() {

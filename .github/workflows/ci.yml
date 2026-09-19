@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # The package floor and the current LTS line.
+        node: [22, 24]
+    env:
+      EGO_LINUX_HEADLESS: "1"
+      EGO_BROWSER_SDK: ${{ github.workspace }}/.ego-lite/package/ego-browser/dist/out/index.js
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the ego-browser SDK sources
+        uses: actions/checkout@v4
+        with:
+          repository: citrolabs/ego-lite
+          path: .ego-lite
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Build the SDK bundle the browser tests drive
+        run: |
+          cd .ego-lite/package/ego-browser
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Report the browser
+        run: google-chrome --version || chromium --version || echo "no Chromium; browser tests will skip"
+      - name: Tests
+        run: node --test test/*.test.js

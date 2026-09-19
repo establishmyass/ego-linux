@@ -176,11 +176,13 @@ EGO_LINUX_HEADLESS=1 npm run e2e
 
 ## Verification
 
-`npm test` runs unit tests over the snapshot renderer, a real-Chromium smoke
-test, and an integration suite covering cookie seeding and late sync,
-localStorage/sessionStorage capture and opt-in seeding, per-Space CDP scoping, Space restore
-after a browser restart, and user-control handoff/takeover (the browser-backed
-tests skip when Chromium or the SDK bundle is missing).
+`npm test` runs unit tests over the snapshot renderer and the Space registry, a
+real-Chromium smoke test, and an integration suite covering cookie seeding and
+late sync, localStorage/sessionStorage capture and opt-in seeding, per-Space CDP
+scoping, Space restore after a browser restart, profile/Chrome-import handling,
+and user-control handoff/takeover (the browser-backed tests skip when Chromium
+or the SDK bundle is missing). CI (`.github/workflows/ci.yml`) builds the SDK
+bundle from `citrolabs/ego-lite` and runs everything on Node 22 and 24.
 
 Against the upstream suite on Chromium 153 / Node 26:
 
@@ -229,6 +231,8 @@ src/spaces.js     Space registry, browser contexts, tab inventory
 src/snapshot.js   AX-tree collection + native snapshot rendering
 src/native.js     globalThis.ego implementation
 src/cli.js        ego-browser CLI
+test/             unit + real-Chromium integration tests
+.github/          CI: build the SDK bundle, run the suite on Node 22 and 24
 ```
 
 The SDK's raw CDP traffic and the bridge's own CDP calls use **separate
