@@ -400,6 +400,121 @@ export function storageOrigin(url) {
   }
 }
 
+/** Poll until the document at `url` is no longer loading. */
+async function waitForDocumentUrl(
+  internalCdp,
+  sessionId,
+  url,
+  timeoutMs = STORAGE_READY_TIMEOUT_MS,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const { result } = await internalCdp.send(
+        "Runtime.evaluate",
+        {
+          expression: "({href: location.href, ready: document.readyState})",
+          returnByValue: true,
+        },
+        sessionId,
+      );
+      const value = result?.value;
+      if (
+        value &&
+        typeof value.href === "string" &&
+        value.href.startsWith(url) &&
+        value.ready !== "loading"
+      ) {
+        return true;
+      }
+    } catch {
+      // The frame is still swapping; retry until the deadline.
+    }
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  return false;
+}
+
+async function navigateAndWait(
+  internalCdp,
+  sessionId,
+  url,
+  timeoutMs = STORAGE_READY_TIMEOUT_MS,
+) {
+  await internalCdp.send("Page.navigate", { url }, sessionId);
+  return waitForDocumentUrl(internalCdp, sessionId, url, timeoutMs);
+}
+
+/** Read one origin's localStorage through a tab that can reach it. */
+export async function readOriginStorage(internalCdp, targetId, origin) {
+  let sessionId;
+  try {
+    sessionId = await internalCdp.attach(targetId);
+    if (!(await navigateAndWait(internalCdp, sessionId, origin))) return [];
+    const { result } = await internalCdp.send(
+      "Runtime.evaluate",
+      {
+        expression:
+          "(() => { try { return Object.entries(localStorage) } catch { return null } })()",
+        returnByValue: true,
+      },
+      sessionId,
+    );
+    return Array.isArray(result?.value) ? result.value : [];
+  } catch {
+    return [];
+  } finally {
+    if (sessionId) await internalCdp.detach(sessionId);
+  }
+}
+
+/**
+ * Seed a fresh tab with recorded storage before the page's own scripts run.
+ * The bootstrap is registered on the new document and only applies when the
+ * document's origin matches, so the navigation itself is the only load.
+ */
+export async function primeTabStorage(
+  internalCdp,
+  targetId,
+  url,
+  origin,
+  entries,
+) {
+  if (!origin || !entries) return false;
+  const data = {};
+  for (const [key, value] of Object.entries(entries)) {
+    if (typeof value !== "string" || value.length > MAX_STORAGE_VALUE) continue;
+    data[key] = value;
+  }
+  if (Object.keys(data).length === 0) return false;
+  let sessionId;
+  try {
+    sessionId = await internalCdp.attach(targetId);
+    // Chromium only installs new-document scripts while the Page domain is on.
+    await internalCdp.send("Page.enable", {}, sessionId).catch(() => {});
+    const source = `(() => {
+      try {
+        if (location.origin !== ${JSON.stringify(origin)}) return;
+        const data = ${JSON.stringify(data)};
+        for (const [key, value] of Object.entries(data)) {
+          if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
+        }
+      } catch {}
+    })()`;
+    await internalCdp.send(
+      "Page.addScriptToEvaluateOnNewDocument",
+      { source },
+      sessionId,
+    );
+    await navigateAndWait(internalCdp, sessionId, url);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (sessionId) await internalCdp.detach(sessionId);
+  }
+}
+
 /** Poll until the document exists locally, so localStorage is addressable. */
 async function waitForDocument(internalCdp, sessionId, timeoutMs) {
   const deadline = Date.now() + timeoutMs;

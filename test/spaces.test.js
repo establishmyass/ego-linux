@@ -281,6 +281,43 @@ test(
         await relaunched.ego.closeTaskSpace();
         relaunched.ego.useTaskSpace(task.id);
       });
+
+      await t.test("opt-in profile storage seeding reaches a new Space", async () => {
+        const source = new InternalCdp(
+          (await ensureBrowser(profileId, { headless: true })).internal,
+        );
+        const { targetId: writer } = await source.send("Target.createTarget", {
+          url: `${base}/writer`,
+        });
+        const writerSession = await source.attach(writer);
+        await source.send(
+          "Runtime.evaluate",
+          { expression: "localStorage.setItem('profile-token', 'tok-profile')" },
+          writerSession,
+        );
+        await source.detach(writerSession);
+
+        const seeds = await installEgoLinuxBridge({
+          headless: true,
+          syncStorage: true,
+        });
+        try {
+          const space = await seeds.ego.createTaskSpace("storage-seed");
+          seeds.ego.useTaskSpace(space.id);
+          const tab = await seeds.ego.createTab(`${base}/seeded`);
+          const session = await source.attach(tab.targetId);
+          const { result } = await source.send(
+            "Runtime.evaluate",
+            { expression: "localStorage.getItem('profile-token')", returnByValue: true },
+            session,
+          );
+          await source.detach(session);
+          assert.equal(result?.value, "tok-profile");
+          await seeds.ego.closeTaskSpace();
+        } finally {
+          seeds.dispose();
+        }
+      });
     } finally {
       bridge?.dispose();
       relaunched?.dispose();

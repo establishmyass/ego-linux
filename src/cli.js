@@ -50,8 +50,10 @@ Environment:
   EGO_LINUX_HOME        data dir (default ~/.local/share/ego-linux)
   EGO_LINUX_PROFILE     default profile id
   EGO_LINUX_CHROMIUM    Chromium binary
-  EGO_LINUX_HEADLESS=1  run the browser headless
-  EGO_BROWSER_SDK       default SDK bundle path
+  EGO_LINUX_HEADLESS=1      run the browser headless
+  EGO_LINUX_SYNC_STORAGE=1  seed new tabs with the profile's localStorage
+  EGO_LINUX_UNSAFE_CDP=1    disable the per-Space CDP policy (debugging)
+  EGO_BROWSER_SDK           default SDK bundle path
 `;
 
 async function main(argv) {
@@ -80,6 +82,7 @@ function parseFlags(args) {
     sdkPath: undefined,
     profile: undefined,
     headless: undefined,
+    syncStorage: undefined,
     eval: undefined,
   };
   for (let index = 0; index < args.length; index += 1) {
@@ -90,6 +93,8 @@ function parseFlags(args) {
       flags.profile = args[++index];
     } else if (arg === "--headless") {
       flags.headless = true;
+    } else if (arg === "--sync-storage") {
+      flags.syncStorage = true;
     } else if (arg === "-e" || arg === "--eval") {
       flags.eval = args[++index];
     } else if (arg === "-h" || arg === "--help") {
@@ -108,6 +113,7 @@ async function runNodejs(args) {
   const bridge = await installEgoLinuxBridge({
     profileId: flags.profile,
     headless: flags.headless,
+    syncStorage: flags.syncStorage,
   });
   const sdk = await import(pathToFileURL(sdkPath).href);
   let code = 0;

@@ -33,12 +33,14 @@ import {
   createSpace,
   ensureSpaceContext,
   listContextTargets,
+  primeTabStorage,
+  readOriginStorage,
   SpaceStore,
   storageOrigin,
   syncCookies,
 } from "./spaces.js";
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 
 export const EGO_CODES = Object.freeze({
   BROWSER_UNAVAILABLE: "EGO_BROWSER_UNAVAILABLE",
@@ -128,12 +130,17 @@ export class EgoLinuxBridge {
   #lazy = false;
   #unsafeCdp = false;
   #sdkPending = new Map();
+  #syncStorage = false;
+  #storageCache = new Map();
+  #storageSources = new Map();
 
   constructor(options = {}) {
     this.#defaultProfileId = options.profileId;
     this.#headless = options.headless ?? process.env.EGO_LINUX_HEADLESS === "1";
     this.#lazy = options.lazy === true;
     this.#unsafeCdp = process.env.EGO_LINUX_UNSAFE_CDP === "1";
+    this.#syncStorage =
+      options.syncStorage ?? process.env.EGO_LINUX_SYNC_STORAGE === "1";
   }
 
   get ego() {
@@ -286,6 +293,28 @@ export class EgoLinuxBridge {
       results.push({ profileId: profile.id });
     }
     return results;
+  }
+
+  /**
+   * Read one origin's localStorage from the profile's own context. This loads
+   * the site in the profile (the only way CDP can address that origin's
+   * storage), so it is opt-in, cached per process, and results are only ever
+   * copied into the Space — never written back to the profile.
+   */
+  async #profileStorage(runtime, origin) {
+    const key = `${runtime.profile.id}|${origin}`;
+    const cached = this.#storageCache.get(key);
+    if (cached && Date.now() - cached.at < 300_000) return cached.entries;
+    let targetId = this.#storageSources.get(runtime.profile.id);
+    if (!targetId) {
+      ({ targetId } = await runtime.internalCdp.send("Target.createTarget", {
+        url: "about:blank",
+      }));
+      this.#storageSources.set(runtime.profile.id, targetId);
+    }
+    const entries = await readOriginStorage(runtime.internalCdp, targetId, origin);
+    this.#storageCache.set(key, { at: Date.now(), entries });
+    return entries;
   }
 
   /** Snapshot each tab's localStorage into the Space registry. */
@@ -652,13 +681,33 @@ export class EgoLinuxBridge {
     // A new tab is the natural moment to pull in logins the profile gained
     // after this Space was created.
     await syncCookies(runtime.internalCdp, live.contextId);
+    // Opt-in: seed the origin's localStorage from the profile before the page
+    // boots, using a bootstrap script instead of a second load.
+    const origin = storageOrigin(url);
+    let seeded = null;
+    if (this.#syncStorage && origin && !runtime.store.storageFor(live.id, origin)) {
+      const entries = await this.#profileStorage(runtime, origin).catch(() => []);
+      if (entries.length > 0) {
+        runtime.store.recordStorage(live.id, origin, entries);
+        seeded = { origin, entries: runtime.store.storageFor(live.id, origin) };
+      }
+    }
     const { targetId } = await runtime.internalCdp.send("Target.createTarget", {
-      url,
+      url: seeded ? "about:blank" : url,
       browserContextId: live.contextId,
       background: false,
     });
     if (!targetId) {
       return egoError("createTab failed", EGO_CODES.OPERATION_FAILED);
+    }
+    if (seeded) {
+      await primeTabStorage(
+        runtime.internalCdp,
+        targetId,
+        url,
+        seeded.origin,
+        seeded.entries,
+      ).catch(() => {});
     }
     this.#activeTargets.set(live.id, targetId);
     this.#targetContexts.set(targetId, live.contextId);

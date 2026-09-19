@@ -89,7 +89,8 @@ Rules derived from the harness parsers (`snapshot-result.ts`,
 ## CLI
 
 ```text
-ego-browser nodejs [--sdk-path <bundle>] [--profile <id>] [--headless] <<'JS' … JS
+ego-browser nodejs [--sdk-path <bundle>] [--profile <id>] [--headless]
+                   [--sync-storage] <<'JS' … JS
   -e '<js>'                              run a script without a heredoc
 ego-browser profiles                     list profiles
 ego-browser import-chrome [profileId]    copy Chrome cookies/logins/bookmarks/localStorage
@@ -108,8 +109,8 @@ agent observes the change on its next call (a hand-off makes mutating bindings
 answer `EGO_TASK_SPACE_USER_IN_CONTROL`, exactly like the native boundary).
 
 Environment: `EGO_LINUX_HOME`, `EGO_LINUX_PROFILE`, `EGO_LINUX_CHROMIUM`,
-`EGO_LINUX_HEADLESS=1`, `EGO_BROWSER_SDK`, `EGO_LINUX_CHROME_DIR` (source for
-`import-chrome`).
+`EGO_LINUX_HEADLESS=1`, `EGO_LINUX_SYNC_STORAGE=1`, `EGO_LINUX_UNSAFE_CDP=1`,
+`EGO_BROWSER_SDK`, `EGO_LINUX_CHROME_DIR` (source for `import-chrome`).
 
 ### Installing for agents
 
@@ -149,6 +150,12 @@ EGO_LINUX_HEADLESS=1 npm run e2e
 - **Form state is in the snapshot.** Textboxes, comboboxes, sliders and
   checkboxes print `value=` / `checked=` metadata, so reading a filled form
   does not cost an extra `page.evaluate()`. Chromium masks password values.
+- **SPA logins can be seeded on request.** With `--sync-storage` (or
+  `EGO_LINUX_SYNC_STORAGE=1`), a new tab whose origin has no Space storage yet
+  gets the profile's localStorage through a bootstrap script that runs before
+  the page's own scripts — no extra load and no reload. Reading it means loading
+  that origin in the profile context, which is why this is off by default and
+  cached per process.
 - **Raw CDP is scoped to the selected Space.** Session commands must belong to
   it, `Target.createTarget` gets its browser context injected,
   `Target.getTargets` and target lifecycle events are filtered to it,
@@ -160,9 +167,9 @@ EGO_LINUX_HEADLESS=1 npm run e2e
 
 `npm test` runs unit tests over the snapshot renderer, a real-Chromium smoke
 test, and an integration suite covering cookie seeding and late sync,
-localStorage capture, Space restore after a browser restart, and user-control
-handoff/takeover (the browser-backed tests skip when Chromium or the SDK bundle
-is missing).
+localStorage capture and opt-in seeding, per-Space CDP scoping, Space restore
+after a browser restart, and user-control handoff/takeover (the browser-backed
+tests skip when Chromium or the SDK bundle is missing).
 
 Against the upstream suite on Chromium 153 / Node 26:
 
@@ -204,9 +211,9 @@ collide or leak between them.
 
 - Browser contexts are not durable: a restored Space brings back cookie state,
   tab URLs and a localStorage snapshot, but not IndexedDB or sessionStorage.
-- Only cookies sync from the profile into a Space. Copying the profile's
-  localStorage would require loading each origin in the profile context (with
-  its real side effects) and is deliberately not done.
+- Only cookies sync from the profile into a Space by default. localStorage
+  seeding needs `--sync-storage`, because reading it loads the origin in the
+  profile context (with that site's real side effects).
 - User control is registry state. There is no in-browser overlay, and Chromium
   exposes no CDP event for permission prompts or a manual takeover, so those
   cannot auto-pause the agent the way the patched engine does.
