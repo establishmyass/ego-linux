@@ -149,6 +149,12 @@ EGO_LINUX_HEADLESS=1 npm run e2e
 - **Form state is in the snapshot.** Textboxes, comboboxes, sliders and
   checkboxes print `value=` / `checked=` metadata, so reading a filled form
   does not cost an extra `page.evaluate()`. Chromium masks password values.
+- **Raw CDP is scoped to the selected Space.** Session commands must belong to
+  it, `Target.createTarget` gets its browser context injected,
+  `Target.getTargets` and target lifecycle events are filtered to it,
+  `Storage.*` cookie calls default to its jar, and context creation/disposal and
+  `Browser.close` are refused with a protocol error. `EGO_LINUX_UNSAFE_CDP=1`
+  turns the policy off for debugging.
 
 ## Verification
 

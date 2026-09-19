@@ -2,7 +2,7 @@
 name: ego-browser-linux
 description: Browser automation on Linux through ego-browser (ego-lite) and a real local Chromium. Use when a task needs to open or drive websites, fill forms, click through logged-in sessions, extract page data, take screenshots, test or dogfood a web app, or verify what a page actually shows. Runs on this machine, inherits the user's imported logins, and leaves the browser running between invocations.
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
   date: "2026-09-18"
 ---
 
@@ -55,6 +55,8 @@ for signatures and uncommon options.
   next run reopens them and merges cookies again. Page storage inside those tabs
   is gone — reload and re-login with `import-chrome`/`sync` if a site depended
   on it.
+- Raw CDP (`page.cdp()`, `task.cdp()`) stays inside the current Space: other
+  Spaces and the user's own context are invisible and cannot be driven.
 - The user can pause you: `ego-browser handoff <name|id>` gives a Space back,
   and mutating helpers then fail with `EGO_TASK_SPACE_USER_IN_CONTROL` until
   `ego-browser takeover <name|id>`. That failure is a hard stop — report it and

@@ -38,7 +38,7 @@ import {
   syncCookies,
 } from "./spaces.js";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 
 export const EGO_CODES = Object.freeze({
   BROWSER_UNAVAILABLE: "EGO_BROWSER_UNAVAILABLE",
@@ -53,6 +53,43 @@ export const EGO_CODES = Object.freeze({
   TASK_SPACE_USER_IN_CONTROL: "EGO_TASK_SPACE_USER_IN_CONTROL",
   WEB_CONTENTS_UNAVAILABLE: "EGO_WEB_CONTENTS_UNAVAILABLE",
 });
+
+/**
+ * Raw CDP is routed through the selected Space. The SDK keeps the full protocol
+ * for its own targets, but browser-level commands and target lifecycle events
+ * are scoped so one Space can never read or drive another Space or the user's
+ * profile context. EGO_LINUX_UNSAFE_CDP=1 disables the policy for debugging.
+ */
+const CDP_DENY = new Set([
+  "Browser.close",
+  "Browser.crash",
+  "Browser.crashGpuProcess",
+  "Target.createBrowserContext",
+  "Target.disposeBrowserContext",
+  "Target.getBrowserContexts",
+  "Target.exposeDevToolsProtocol",
+]);
+
+const CDP_TARGET_SCOPED = new Set([
+  "Target.activateTarget",
+  "Target.attachToTarget",
+  "Target.closeTarget",
+  "Target.getTargetInfo",
+]);
+
+const CDP_STORAGE_SCOPED = new Set([
+  "Storage.clearCookies",
+  "Storage.clearDataForOrigin",
+  "Storage.getCookies",
+  "Storage.setCookies",
+]);
+
+const CDP_TARGET_EVENTS = new Set([
+  "Target.targetCreated",
+  "Target.targetCrashed",
+  "Target.targetDestroyed",
+  "Target.targetInfoChanged",
+]);
 
 function egoError(message, error_code) {
   return { error: message, error_code };
@@ -89,11 +126,14 @@ export class EgoLinuxBridge {
   #ego = null;
   #headless;
   #lazy = false;
+  #unsafeCdp = false;
+  #sdkPending = new Map();
 
   constructor(options = {}) {
     this.#defaultProfileId = options.profileId;
     this.#headless = options.headless ?? process.env.EGO_LINUX_HEADLESS === "1";
     this.#lazy = options.lazy === true;
+    this.#unsafeCdp = process.env.EGO_LINUX_UNSAFE_CDP === "1";
   }
 
   get ego() {
@@ -306,11 +346,19 @@ export class EgoLinuxBridge {
       } catch {
         // Malformed frames are not part of the CDP contract.
       }
+      const context = this.#unsafeCdp ? null : this.#selectedContextId();
+      const foreignEvent = this.#isForeignTargetEvent(message, context);
       this.#track(profileId, message);
+      let outgoing = text;
+      if (message && Object.hasOwn(message, "id") && !this.#unsafeCdp) {
+        outgoing = this.#rewriteSdkResponse(message, context);
+        this.#sdkPending.delete(message.id);
+      }
+      if (foreignEvent) return;
       const callback = this.#ego?.onCDPMessage;
       if (typeof callback === "function") {
         try {
-          callback(text);
+          callback(outgoing);
         } catch (error) {
           console.error("[ego-linux] onCDPMessage failed:", error);
         }
@@ -758,6 +806,19 @@ export class EgoLinuxBridge {
         error_code: EGO_CODES.CDP_CHANNEL_UNAVAILABLE,
       });
     }
+    let outgoing = message;
+    if (!this.#unsafeCdp) {
+      const context = this.#selectedContextId();
+      const decision = this.#cdpDecision(parsed, context);
+      if (decision.deny) {
+        this.#denyCdp(parsed.id, parsed.method, decision.deny);
+        return;
+      }
+      if (decision.params) {
+        parsed = { ...parsed, params: decision.params };
+        outgoing = JSON.stringify(parsed);
+      }
+    }
     if (parsed.method === "Target.activateTarget" && parsed.params?.targetId) {
       const owner = this.#spaceForTarget(parsed.params.targetId);
       if (owner) {
@@ -767,13 +828,131 @@ export class EgoLinuxBridge {
         });
       }
     }
+    this.#rememberSdkRequest(parsed);
     try {
-      selected.runtime.public.forward(message);
+      selected.runtime.public.forward(outgoing);
     } catch (error) {
       throw Object.assign(new Error(error?.message || "CDP send failed"), {
         error_code: EGO_CODES.CDP_SEND_FAILED,
       });
     }
+  }
+
+  /** Context of the selected Space, or null when nothing is selected. */
+  #selectedContextId() {
+    if (this.#selectedId === null) return null;
+    for (const runtime of this.#runtimes.values()) {
+      const space = runtime.store.byId(this.#selectedId);
+      if (space) return space.contextId;
+    }
+    return null;
+  }
+
+  /**
+   * Decide what to do with one SDK message: deny cross-Space access, inject the
+   * Space context where the protocol would otherwise default to the profile's,
+   * and leave everything else untouched.
+   */
+  #cdpDecision(parsed, context) {
+    const method = parsed.method;
+    if (typeof method !== "string" || method.length === 0) {
+      return { deny: "message has no method" };
+    }
+    if (CDP_DENY.has(method)) {
+      return { deny: "not available inside a task space" };
+    }
+    const params = { ...(parsed.params || {}) };
+    if (method === "Target.createTarget") {
+      if (params.browserContextId && params.browserContextId !== context) {
+        return { deny: "target context is outside this task space" };
+      }
+      params.browserContextId = context;
+      return { params };
+    }
+    if (CDP_TARGET_SCOPED.has(method) && typeof params.targetId === "string") {
+      const known = this.#targetContexts.get(params.targetId);
+      if (known !== undefined && known !== context) {
+        return { deny: "target is outside this task space" };
+      }
+    }
+    if (CDP_STORAGE_SCOPED.has(method)) {
+      if (params.browserContextId && params.browserContextId !== context) {
+        return { deny: "storage context is outside this task space" };
+      }
+      params.browserContextId = context;
+      return { params };
+    }
+    if (parsed.sessionId) {
+      const targetId = this.#sessionTargets.get(parsed.sessionId);
+      const known = targetId ? this.#targetContexts.get(targetId) : undefined;
+      if (known !== undefined && known !== context) {
+        return { deny: "session belongs to another task space" };
+      }
+    }
+    return {};
+  }
+
+  #rememberSdkRequest(parsed) {
+    if (parsed.id === undefined) return;
+    this.#sdkPending.set(parsed.id, {
+      method: parsed.method,
+      params: parsed.params || {},
+      at: Date.now(),
+    });
+    if (this.#sdkPending.size <= 500) return;
+    for (const [id, entry] of this.#sdkPending) {
+      if (Date.now() - entry.at > 60_000) this.#sdkPending.delete(id);
+      if (this.#sdkPending.size <= 400) break;
+    }
+  }
+
+  #rewriteSdkResponse(message, context) {
+    const pending = this.#sdkPending.get(message.id);
+    if (!pending) return JSON.stringify(message);
+    if (
+      pending.method === "Target.attachToTarget" &&
+      message.result?.sessionId &&
+      typeof pending.params.targetId === "string"
+    ) {
+      this.#sessionTargets.set(message.result.sessionId, pending.params.targetId);
+    }
+    if (
+      pending.method === "Target.getTargets" &&
+      context &&
+      Array.isArray(message.result?.targetInfos)
+    ) {
+      message.result.targetInfos = message.result.targetInfos.filter(
+        (info) => info.browserContextId === context,
+      );
+    }
+    return JSON.stringify(message);
+  }
+
+  /** Target lifecycle events for other Spaces or the profile are not ours. */
+  #isForeignTargetEvent(message, context) {
+    if (!context || !message?.method) return false;
+    if (!CDP_TARGET_EVENTS.has(message.method)) return false;
+    const params = message.params || {};
+    const targetId = params.targetId || params.targetInfo?.targetId;
+    const targetContext =
+      params.targetInfo?.browserContextId ??
+      (targetId ? this.#targetContexts.get(targetId) : undefined);
+    return targetContext !== undefined && targetContext !== context;
+  }
+
+  #denyCdp(id, method, reason) {
+    if (id === undefined) return;
+    const payload = JSON.stringify({
+      id,
+      error: { code: -32601, message: `${method}: ${reason}` },
+    });
+    queueMicrotask(() => {
+      try {
+        this.#ego?.onCDPMessage?.(payload);
+      } catch (error) {
+        console.error("[ego-linux] onCDPMessage failed:", error);
+      }
+    });
   }
 
   #selectedSpaceSync() {

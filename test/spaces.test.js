@@ -195,6 +195,92 @@ test(
         assert.ok(synced.length >= 1);
         assert.ok(synced.every((entry) => typeof entry.added === "number"));
       });
+
+      await t.test("raw CDP stays inside the selected Space", async () => {
+        const [task] = await relaunched.listSpaces();
+        const other = await relaunched.ego.createTaskSpace("parity-other");
+        await relaunched.ego.useTaskSpace(other.id);
+        const otherTab = await relaunched.ego.createTab(`${base}/other`);
+        relaunched.ego.useTaskSpace(task.id);
+
+        const responses = new Map();
+        let nextId = 1;
+        relaunched.ego.onCDPMessage = (text) => {
+          let message;
+          try {
+            message = JSON.parse(text);
+          } catch {
+            return;
+          }
+          if (message.id !== undefined && responses.has(message.id)) {
+            const settle = responses.get(message.id);
+            responses.delete(message.id);
+            settle(message);
+          }
+        };
+        const call = (method, params = {}) =>
+          new Promise((resolvePromise, reject) => {
+            const id = nextId++;
+            const timer = setTimeout(() => {
+              responses.delete(id);
+              reject(new Error(`timed out: ${method}`));
+            }, 5000);
+            responses.set(id, (message) => {
+              clearTimeout(timer);
+              if (message.error) reject(new Error(message.error.message));
+              else resolvePromise(message.result);
+            });
+            relaunched.ego.sendCDPMessage(JSON.stringify({ id, method, params }));
+          });
+
+        const store = new SpaceStore(
+          listProfiles().find((profile) => profile.id === profileId),
+        );
+        const contextId = store.byId(task.id).contextId;
+
+        const { targetInfos } = await call("Target.getTargets");
+        assert.ok(
+          targetInfos.length > 0 &&
+            targetInfos.every((info) => info.browserContextId === contextId),
+          JSON.stringify(targetInfos.map((info) => info.browserContextId)),
+        );
+        await assert.rejects(
+          call("Target.attachToTarget", { targetId: otherTab.targetId, flatten: true }),
+          /outside this task space/,
+        );
+        await assert.rejects(
+          call("Target.closeTarget", { targetId: otherTab.targetId }),
+          /outside this task space/,
+        );
+        await assert.rejects(call("Target.getBrowserContexts"), /not available/);
+
+        const created = await call("Target.createTarget", { url: "about:blank" });
+        const { tabs } = await relaunched.ego.listTabs();
+        assert.ok(
+          tabs.some((tab) => tab.targetId === created.targetId),
+          "a CDP-created target lands in the Space",
+        );
+
+        // A cookie that only exists in the profile context must not be visible.
+        const conn = new InternalCdp(
+          (await ensureBrowser(profileId, { headless: true })).internal,
+        );
+        await conn.send("Target.createTarget", { url: `${base}/cookie?c=default-only` });
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          const { cookies = [] } = await conn.send("Storage.getCookies", {});
+          if (cookies.some((cookie) => cookie.name === "default-only")) break;
+          await new Promise((done) => setTimeout(done, 100));
+        }
+        const spaceCookies = await call("Storage.getCookies");
+        assert.ok(
+          !spaceCookies.cookies.some((cookie) => cookie.name === "default-only"),
+          "the profile jar is not readable through the Space",
+        );
+
+        await relaunched.ego.useTaskSpace(other.id);
+        await relaunched.ego.closeTaskSpace();
+        relaunched.ego.useTaskSpace(task.id);
+      });
     } finally {
       bridge?.dispose();
       relaunched?.dispose();
