@@ -2,6 +2,8 @@
  * Minimal Chrome DevTools Protocol transport over a browser-level WebSocket.
  * Node 22+ ships a global WebSocket, so this has no dependencies.
  */
+const DEFAULT_SEND_TIMEOUT_MS = 15000;
+
 export class CdpConnection {
   #ws;
   #nextId = 1;
@@ -64,8 +66,12 @@ export class CdpConnection {
     return () => this.#closeHandlers.delete(handler);
   }
 
-  /** Send a CDP command and resolve its `result`; rejects on protocol errors. */
-  send(method, params = {}, sessionId) {
+  /**
+   * Send a CDP command and resolve its `result`; rejects on protocol errors.
+   * Every request carries a deadline: a session that dies mid-command must not
+   * hang an internal caller forever.
+   */
+  send(method, params = {}, sessionId, timeoutMs = DEFAULT_SEND_TIMEOUT_MS) {
     const id = this.#nextId++;
     const payload = JSON.stringify({
       id,
@@ -74,10 +80,16 @@ export class CdpConnection {
       ...(sessionId ? { sessionId } : {}),
     });
     return new Promise((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject, method });
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new Error(`CDP request timed out: ${method}`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.#pending.set(id, { resolve, reject, method, timer });
       try {
         this.#ws.send(payload);
       } catch (error) {
+        clearTimeout(timer);
         this.#pending.delete(id);
         reject(error);
       }
@@ -111,6 +123,7 @@ export class CdpConnection {
       const pending = this.#pending.get(message.id);
       if (pending) {
         this.#pending.delete(message.id);
+        clearTimeout(pending.timer);
         if (message.error) {
           const error = new Error(
             message.error.message || `${pending.method} failed`,
@@ -130,6 +143,7 @@ export class CdpConnection {
     if (this.closed) return;
     this.closed = true;
     for (const pending of this.#pending.values()) {
+      clearTimeout(pending.timer);
       pending.reject(new Error("CDP connection closed"));
     }
     this.#pending.clear();
@@ -150,8 +164,8 @@ export class InternalCdp {
     return this.#connection;
   }
 
-  send(method, params = {}, sessionId) {
-    return this.#connection.send(method, params, sessionId);
+  send(method, params = {}, sessionId, timeoutMs) {
+    return this.#connection.send(method, params, sessionId, timeoutMs);
   }
 
   async attach(targetId) {

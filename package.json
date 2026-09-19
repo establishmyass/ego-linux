@@ -1,6 +1,6 @@
 {
   "name": "ego-linux",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Linux native bridge and CLI for the ego-browser agent automation harness: the reverse-engineered ego lite globalThis.ego bindings, backed by stock Chromium over CDP.",
   "type": "module",
   "bin": {

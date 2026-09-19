@@ -19,6 +19,11 @@ import { readProfileCookies } from "./chromium.js";
 
 const MAX_RESTORED_TABS = 25;
 const RELOAD_TTL_MS = 1000;
+// Space storage snapshots land in spaces.json, so each level is capped.
+const MAX_STORAGE_ORIGINS = 50;
+const MAX_STORAGE_ENTRIES = 200;
+const MAX_STORAGE_VALUE = 4096;
+const STORAGE_READY_TIMEOUT_MS = 5000;
 
 export class SpaceStore {
   #profile;
@@ -120,6 +125,52 @@ export class SpaceStore {
     return this.#dirty;
   }
 
+  /** Snapshot one origin's localStorage into the Space record. */
+  recordStorage(id, origin, entries) {
+    if (typeof origin !== "string" || !/^https?:\/\//.test(origin)) return false;
+    if (!Array.isArray(entries) || entries.length === 0) return false;
+    const space = this.#state.spaces.find((entry) => entry.id === Number(id));
+    if (!space) return false;
+    const storage = space.storage || (space.storage = {});
+    const originEntries = storage[origin] || (storage[origin] = {});
+    let changed = false;
+    for (const entry of entries) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const [key, value] = entry;
+      if (typeof key !== "string" || typeof value !== "string") continue;
+      if (key.length > 512 || value.length > MAX_STORAGE_VALUE) continue;
+      if (originEntries[key] === value) continue;
+      originEntries[key] = value;
+      changed = true;
+    }
+    const keys = Object.keys(originEntries);
+    if (keys.length > MAX_STORAGE_ENTRIES) {
+      for (const key of keys.slice(0, keys.length - MAX_STORAGE_ENTRIES)) {
+        delete originEntries[key];
+      }
+      changed = true;
+    }
+    const origins = Object.keys(storage);
+    if (origins.length > MAX_STORAGE_ORIGINS) {
+      origins.sort(
+        (left, right) =>
+          Object.keys(storage[left]).length - Object.keys(storage[right]).length,
+      );
+      for (const extra of origins.slice(0, origins.length - MAX_STORAGE_ORIGINS)) {
+        delete storage[extra];
+      }
+      changed = true;
+    }
+    if (changed) this.#dirty = true;
+    return changed;
+  }
+
+  storageFor(id, origin) {
+    const space = this.#state.spaces.find((entry) => entry.id === Number(id));
+    const entries = space?.storage?.[origin];
+    return entries && Object.keys(entries).length > 0 ? entries : null;
+  }
+
   async save() {
     const temp = `${this.#path}.${process.pid}.tmp`;
     await writeFile(temp, `${JSON.stringify(this.#state, null, 2)}\n`);
@@ -192,7 +243,22 @@ function sanitize(space) {
   const tabs = Array.isArray(space.tabs)
     ? space.tabs.filter((tab) => typeof tab?.url === "string" && tab.url.length > 0)
     : [];
-  return { ...space, tabs };
+  const storage = {};
+  if (space.storage && typeof space.storage === "object") {
+    for (const [origin, entries] of Object.entries(space.storage)) {
+      if (!/^https?:\/\//.test(origin) || !entries || typeof entries !== "object") {
+        continue;
+      }
+      const clean = {};
+      for (const [key, value] of Object.entries(entries)) {
+        if (typeof value === "string" && value.length <= MAX_STORAGE_VALUE) {
+          clean[key] = value;
+        }
+      }
+      if (Object.keys(clean).length > 0) storage[origin] = clean;
+    }
+  }
+  return { ...space, tabs, storage };
 }
 
 export async function listBrowserContexts(internalCdp) {
@@ -307,6 +373,7 @@ async function restoreTabs(internalCdp, contextId, space) {
       });
       tabs.push({ targetId, url: tab.url, title: tab.title || "" });
       if (tab.targetId === previousActive) activeTargetId = targetId;
+      await applyStorageToTab(internalCdp, targetId, tab.url, space);
     } catch {
       // Internal or now-invalid URLs are skipped; the rest still restore.
     }
@@ -320,6 +387,78 @@ async function restoreTabs(internalCdp, contextId, space) {
     tabs.push({ targetId, url: "about:blank", title: "" });
   }
   return { activeTargetId: activeTargetId ?? null, tabs };
+}
+
+export function storageOrigin(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+      ? parsed.origin
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Poll until the document exists locally, so localStorage is addressable. */
+async function waitForDocument(internalCdp, sessionId, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const { result } = await internalCdp.send(
+        "Runtime.evaluate",
+        { expression: "document.readyState", returnByValue: true },
+        sessionId,
+      );
+      if (result?.value && result.value !== "loading") return true;
+    } catch {
+      // The frame is still swapping; retry until the deadline.
+    }
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  return false;
+}
+
+/**
+ * Re-seed a restored tab with its recorded localStorage. Browser contexts are
+ * not durable, so the values come from the Space registry; the tab must finish
+ * loading before storage is addressable, and a reload is needed when the app
+ * already booted without them.
+ */
+async function applyStorageToTab(internalCdp, targetId, url, space) {
+  const origin = storageOrigin(url);
+  const entries = origin ? space.storage?.[origin] : null;
+  if (!entries || Object.keys(entries).length === 0) return false;
+  let sessionId;
+  try {
+    sessionId = await internalCdp.attach(targetId);
+    await waitForDocument(internalCdp, sessionId, STORAGE_READY_TIMEOUT_MS);
+    const expression = `(() => {
+      const data = ${JSON.stringify(entries)};
+      let changed = 0;
+      for (const [key, value] of Object.entries(data)) {
+        if (localStorage.getItem(key) === null) {
+          localStorage.setItem(key, value);
+          changed++;
+        }
+      }
+      return changed;
+    })()`;
+    const { result } = await internalCdp.send(
+      "Runtime.evaluate",
+      { expression, returnByValue: true },
+      sessionId,
+    );
+    if (Number(result?.value) > 0) {
+      await internalCdp.send("Page.reload", {}, sessionId).catch(() => {});
+      await waitForDocument(internalCdp, sessionId, STORAGE_READY_TIMEOUT_MS);
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (sessionId) await internalCdp.detach(sessionId);
+  }
 }
 
 /**

@@ -34,10 +34,11 @@ import {
   ensureSpaceContext,
   listContextTargets,
   SpaceStore,
+  storageOrigin,
   syncCookies,
 } from "./spaces.js";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 export const EGO_CODES = Object.freeze({
   BROWSER_UNAVAILABLE: "EGO_BROWSER_UNAVAILABLE",
@@ -225,7 +226,7 @@ export class EgoLinuxBridge {
     return results;
   }
 
-  /** Record live tabs so a browser restart can reopen each Space. */
+  /** Record live tabs and localStorage so a restart can reopen each Space. */
   async flushTabs(profileId) {
     const profiles = profileId ? [resolveProfile(profileId)] : listProfiles();
     const results = [];
@@ -237,12 +238,42 @@ export class EgoLinuxBridge {
           runtime.internalCdp,
           space.contextId,
         );
-        if (targets.length > 0) runtime.store.recordTabs(space.id, targets);
+        if (targets.length === 0) continue;
+        runtime.store.recordTabs(space.id, targets);
+        await this.#captureStorage(runtime, space, targets);
       }
       runtime.store.saveSync();
       results.push({ profileId: profile.id });
     }
     return results;
+  }
+
+  /** Snapshot each tab's localStorage into the Space registry. */
+  async #captureStorage(runtime, space, targets) {
+    for (const target of targets) {
+      const origin = storageOrigin(target.url);
+      if (!origin) continue;
+      let sessionId;
+      try {
+        sessionId = await runtime.internalCdp.attach(target.targetId);
+        const { result } = await runtime.internalCdp.send(
+          "Runtime.evaluate",
+          {
+            expression:
+              "(() => { try { return Object.entries(localStorage) } catch { return null } })()",
+            returnByValue: true,
+          },
+          sessionId,
+        );
+        if (Array.isArray(result?.value)) {
+          runtime.store.recordStorage(space.id, origin, result.value);
+        }
+      } catch {
+        // A tab that navigated mid-read, or one without storage access, is skipped.
+      } finally {
+        if (sessionId) await runtime.internalCdp.detach(sessionId);
+      }
+    }
   }
 
   async #runtime(profileId, options = {}) {
@@ -646,6 +677,13 @@ export class EgoLinuxBridge {
         error_code: EGO_CODES.WEB_CONTENTS_UNAVAILABLE,
       });
     }
+    // Snapshotting is the natural checkpoint: remember what the active page
+    // keeps in localStorage so a restart can restore it.
+    await this.#captureStorage(
+      runtime,
+      live,
+      targets.filter((target) => target.targetId === targetId),
+    );
     if (runtime.store.dirty) await runtime.store.save();
     try {
       const collected = await collectAccessibility(runtime.internalCdp, targetId);

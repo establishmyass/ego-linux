@@ -8,7 +8,7 @@ import test from "node:test";
 import { closeBrowser, ensureBrowser, listProfiles } from "../src/chromium.js";
 import { InternalCdp } from "../src/cdp.js";
 import { installEgoLinuxBridge } from "../src/native.js";
-import { SpaceStore } from "../src/spaces.js";
+import { listContextTargets, SpaceStore } from "../src/spaces.js";
 
 // Every module reads EGO_LINUX_HOME lazily, so setting it here isolates the
 // whole file from the developer's real profiles.
@@ -103,6 +103,28 @@ test(
         assert.ok(recorded.some((tab) => tab.url.includes("/page-b")));
       });
 
+      await t.test("the Space's localStorage is captured before a restart", async () => {
+        const [task] = await bridge.listSpaces();
+        const store = new SpaceStore(
+          listProfiles().find((profile) => profile.id === profileId),
+        );
+        const targets = await listContextTargets(cdp, store.byId(task.id).contextId);
+        const pageB = targets.find((target) => target.url.includes("/page-b"));
+        assert.ok(pageB, "page-b tab exists");
+        const session = await cdp.attach(pageB.targetId);
+        await cdp.send(
+          "Runtime.evaluate",
+          { expression: "localStorage.setItem('token', 'tok-123')" },
+          session,
+        );
+        await cdp.detach(session);
+        await bridge.ego.snapshot({ scope: "full_page" });
+        const storage = new SpaceStore(
+          listProfiles().find((profile) => profile.id === profileId),
+        ).byId(task.id).storage;
+        assert.equal(storage?.[base]?.token, "tok-123", JSON.stringify(storage));
+      });
+
       await t.test("a restarted browser reopens the Space's tabs", async () => {
         const [task] = await bridge.listSpaces();
         bridge.dispose();
@@ -120,6 +142,35 @@ test(
         const { tabs } = await relaunched.ego.listTabs();
         const urls = tabs.map((tab) => tab.url);
         assert.ok(urls.some((url) => url.includes("/page-b")), urls.join(","));
+
+        // The recorded localStorage is re-seeded before the app boots. The
+        // pre-restart connection is dead, so take a fresh one.
+        const afterRestart = new InternalCdp(
+          (await ensureBrowser(profileId, { headless: true })).internal,
+        );
+        const store = new SpaceStore(
+          listProfiles().find((profile) => profile.id === profileId),
+        );
+        const space = store.byId(task.id);
+        const restored = (
+          await listContextTargets(afterRestart, space.contextId)
+        ).find((target) => target.url.includes("/page-b"));
+        assert.ok(restored, "page-b was restored");
+        const session = await afterRestart.attach(restored.targetId);
+        let token = null;
+        for (let attempt = 0; attempt < 50 && token !== "tok-123"; attempt += 1) {
+          const { result } = await afterRestart.send(
+            "Runtime.evaluate",
+            { expression: "localStorage.getItem('token')", returnByValue: true },
+            session,
+          );
+          token = result?.value ?? null;
+          if (token !== "tok-123") {
+            await new Promise((done) => setTimeout(done, 200));
+          }
+        }
+        await afterRestart.detach(session);
+        assert.equal(token, "tok-123");
       });
 
       await t.test("user control pauses and resumes the agent", async () => {

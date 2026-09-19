@@ -140,10 +140,12 @@ EGO_LINUX_HEADLESS=1 npm run e2e
   current cookies at creation and again every time it opens a new tab, so a
   login the user made afterwards still reaches it. Cookies already inside the
   Space always win; nothing is copied back into the profile.
-- **Spaces survive a browser restart.** `stop` records the live tab URLs first;
-  when the next run reopens the Space, its tabs and active tab come back and
-  the cookie merge runs again. Page storage inside those tabs does not survive
-  (browser contexts are not durable) — URLs and logins do.
+- **Spaces survive a browser restart.** Every snapshot records the active tab's
+  localStorage and `stop` records every tab's, plus the tab URLs; when the next
+  run reopens the Space, its tabs, active tab and per-origin localStorage come
+  back (a reload is applied when the app already booted without them). The
+  snapshot is capped at 50 origins, 200 entries per origin and 4 KB per value,
+  and IndexedDB/sessionStorage are not covered.
 - **Form state is in the snapshot.** Textboxes, comboboxes, sliders and
   checkboxes print `value=` / `checked=` metadata, so reading a filled form
   does not cost an extra `page.evaluate()`. Chromium masks password values.
@@ -151,9 +153,10 @@ EGO_LINUX_HEADLESS=1 npm run e2e
 ## Verification
 
 `npm test` runs unit tests over the snapshot renderer, a real-Chromium smoke
-test, and an integration suite covering cookie seeding and late sync, Space
-restore after a browser restart, and user-control handoff/takeover (the
-browser-backed tests skip when Chromium or the SDK bundle is missing).
+test, and an integration suite covering cookie seeding and late sync,
+localStorage capture, Space restore after a browser restart, and user-control
+handoff/takeover (the browser-backed tests skip when Chromium or the SDK bundle
+is missing).
 
 Against the upstream suite on Chromium 153 / Node 26:
 
@@ -193,10 +196,11 @@ collide or leak between them.
 
 ## Limitations
 
-- Page storage inside a restored Space is gone: browser contexts are not
-  durable, so only cookie state and tab URLs come back.
-- Only cookies sync between profile and Space; localStorage/IndexedDB-based
-  sessions stay where they were created.
+- Browser contexts are not durable: a restored Space brings back cookie state,
+  tab URLs and a localStorage snapshot, but not IndexedDB or sessionStorage.
+- Only cookies sync from the profile into a Space. Copying the profile's
+  localStorage would require loading each origin in the profile context (with
+  its real side effects) and is deliberately not done.
 - User control is registry state. There is no in-browser overlay, and Chromium
   exposes no CDP event for permission prompts or a manual takeover, so those
   cannot auto-pause the agent the way the patched engine does.
