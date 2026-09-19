@@ -118,11 +118,12 @@ ln -sf "$PWD/bin/ego-browser" ~/.local/bin/ego-browser                        # 
 ln -sfn "$PWD/skills/ego-browser-linux" ~/.agents/skills/ego-browser-linux    # agent skill
 ```
 
-`skills/ego-browser-linux/SKILL.md` is the agent-facing guide. pi and DeepSeek
-Harness both discover `~/.agents/skills` and follow the directory symlink, so
-the repo stays the single copy; the skill points at the canonical ego-browser
-API guide bundled in `dist/out/ego-browser/`. Any other skill or agent that
-expects `ego-browser nodejs` works unchanged once the CLI symlink is in place.
+`skills/ego-browser-linux/SKILL.md` is the agent-facing guide. Agents that
+discover `~/.agents/skills` (pi does, and the loader follows directory symlinks)
+read the repo copy directly, so there is only one version; the skill points at
+the canonical ego-browser API guide bundled in `dist/out/ego-browser/`. Any
+skill or agent that expects `ego-browser nodejs` works unchanged once the CLI
+symlink is in place.
 
 `nodejs --sdk-path` is the same contract the macOS launcher exposes, so the
 upstream real-browser E2E suite runs against this bridge:
