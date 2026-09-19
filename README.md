@@ -233,7 +233,8 @@ Measured warm, headless, on Chromium 153 (the CLI round trip is extra):
 | per-invocation fixed cost (`ego-browser -e 0`) | ≈65 ms |
 | cold run including Chromium launch | ≈0.5 s |
 
-The storage capture reads at most 200 entries per store and skips values over
+Run `npm run bench` (add `-- --cold` to include a browser launch) to reproduce
+the table on this machine. The storage capture reads at most 200 entries per store and skips values over
 4 KB **inside the page**, and repeats are throttled to once per 5 s per tab
 (`stop`/`sync` always capture), so a storage-heavy SPA cannot tax every
 snapshot. Every snapshot re-reads the accessibility tree from the live document — one
@@ -251,6 +252,7 @@ src/spaces.js     Space registry, browser contexts, tab inventory
 src/snapshot.js   AX-tree collection + native snapshot rendering
 src/native.js     globalThis.ego implementation
 src/cli.js        ego-browser CLI
+bench/            latency baseline (`npm run bench`)
 test/             unit + real-Chromium integration tests
 .github/          CI: build the SDK bundle, run the suite on Node 22 and 24
 ```
