@@ -62,6 +62,12 @@ const server = createServer((request, response) => {
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
 const url = `http://127.0.0.1:${server.address().port}/`;
 
+// Start from a clean Space: the harness's per-Space page budget would otherwise
+// fail a repeated bench run.
+await runCli('await completeTaskSpace("bench", { keep: false }).catch(() => {})').catch(
+  () => {},
+);
+
 console.log("per-invocation wall clock (process + SDK + bridge)");
 await report("ego-browser -e 0", "0");
 await report(
@@ -73,8 +79,8 @@ await report(
   `const t = await taskSpace("bench"); const p = t.page("p1"); await p.goto(${JSON.stringify(url)}, { timeout: 30000 }); await p.snapshot({ scope: "full_page" });`,
 );
 await report(
-  "newPage (createTab)",
-  `const t = await taskSpace("bench"); await t.newPage();`,
+  "newPage (createTab, then close)",
+  `const t = await taskSpace("bench"); const p = await t.newPage(); await p.close();`,
 );
 
 console.log("\nin-process stages (one warm process)");
@@ -105,8 +111,9 @@ const stages = await runCli(`
   await page.snapshot({ scope: "full_page" });
   mark("snapshot with storage (throttled)", t);
   t = performance.now();
-  await task.newPage();
+  const extra = await task.newPage();
   mark("newPage", t);
+  await extra.close();
   t = performance.now();
   await listTaskSpaces();
   mark("listTaskSpaces", t);
@@ -134,5 +141,8 @@ if (wantCold) {
   );
 }
 
+await runCli('await completeTaskSpace("bench", { keep: false }).catch(() => {})').catch(
+  () => {},
+);
 server.close();
 process.exit(0);
