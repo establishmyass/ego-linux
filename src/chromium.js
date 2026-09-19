@@ -301,9 +301,37 @@ export async function ensureBrowser(profileId, options = {}) {
   }
   if (cached) connections.delete(profile.id);
 
+  const register = (url, publicConnection, internalConnection) => {
+    const record = {
+      profile,
+      public: publicConnection,
+      internal: internalConnection,
+      url,
+    };
+    connections.set(profile.id, record);
+    publicConnection.onClose(() => {
+      if (connections.get(profile.id) === record) connections.delete(profile.id);
+    });
+    return record;
+  };
+
+  // An existing browser is only reused when *both* connections come up: a
+  // browser that is shutting down still accepts the first socket, and failing
+  // over to a fresh launch beats a half-dead connection.
+  const existingUrl = devtoolsWsUrl(profile);
+  if (existingUrl) {
+    const publicConnection = await tryConnect(existingUrl);
+    if (publicConnection) {
+      const internalConnection = await tryConnect(existingUrl);
+      if (internalConnection) {
+        return register(existingUrl, publicConnection, internalConnection);
+      }
+      publicConnection.close();
+    }
+  }
+
   let publicConnection = null;
-  let url = devtoolsWsUrl(profile);
-  if (url) publicConnection = await tryConnect(url);
+  let url = existingUrl;
   if (!publicConnection) {
     if (options.launch === false) return null;
     const headless =
@@ -325,17 +353,7 @@ export async function ensureBrowser(profileId, options = {}) {
     }
   }
   const internalConnection = await connectWithRetry(url);
-  const record = {
-    profile,
-    public: publicConnection,
-    internal: internalConnection,
-    url,
-  };
-  connections.set(profile.id, record);
-  publicConnection.onClose(() => {
-    if (connections.get(profile.id) === record) connections.delete(profile.id);
-  });
-  return record;
+  return register(url, publicConnection, internalConnection);
 }
 
 export async function browserVersion(connection) {
