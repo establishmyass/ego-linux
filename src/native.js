@@ -33,11 +33,7 @@ import {
   filterableFrames,
   isFastProbe,
 } from "./snapshot.js";
-import {
-  adoptSpaceLedger,
-  HARNESS_INSTANCE_PREFIX,
-  ledgerInstanceKey,
-} from "./ledger.js";
+import { adoptSpaceLedger } from "./ledger.js";
 import {
   applyPermissionPolicy,
   closeSpace,
@@ -108,7 +104,6 @@ const CDP_TARGET_EVENTS = new Set([
 ]);
 
 const STORAGE_CAPTURE_INTERVAL_MS = 5000;
-const LEDGER_CHECK_INTERVAL_MS = 2000;
 
 /** Page-side read that never ships more than the registry is allowed to keep. */
 const STORAGE_READ_EXPRESSION = `(() => {
@@ -185,7 +180,6 @@ export class EgoLinuxBridge {
   #permissionPolicy = null;
   #instanceKey = null;
   #storageCapturedAt = new Map();
-  #ledgerCheckedAt = new Map();
 
   constructor(options = {}) {
     this.#defaultProfileId = options.profileId;
@@ -1011,27 +1005,17 @@ export class EgoLinuxBridge {
         permissions: this.#permissionPolicy.raw,
       });
     }
-    // Point the harness page labels at this Space's tabs whenever its ledger
-    // belongs to another browser instance (or is missing). Checking the stored
-    // id instead of the local `revived` flag keeps this correct when a stopped
-    // browser is still shutting down and the next run briefly reconnects to it.
-    const instanceKey =
-      this.#instanceKey ?? this.instanceKey(runtime.profile.id);
-    if (instanceKey && current.tabs?.length > 0) {
-      const lastCheck = this.#ledgerCheckedAt.get(current.id) || 0;
-      if (Date.now() - lastCheck > LEDGER_CHECK_INTERVAL_MS) {
-        this.#ledgerCheckedAt.set(current.id, Date.now());
-        if (
-          ledgerInstanceKey(current.id) !==
-          `${HARNESS_INSTANCE_PREFIX}${instanceKey}`
-        ) {
-          adoptSpaceLedger({
-            spaceId: current.id,
-            instanceKey,
-            tabs: current.tabs,
-          });
-        }
-      }
+    // Point the harness page labels at this Space's tabs only when the browser
+    // context was actually rebuilt (a restart): the harness's own ledger is
+    // authoritative otherwise, and rewriting it would turn tabs the harness
+    // considers unmanaged into consumed page labels.
+    const revived = live.contextId !== space.contextId;
+    if (revived && current.tabs?.length > 0) {
+      adoptSpaceLedger({
+        spaceId: current.id,
+        instanceKey: this.#instanceKey ?? this.instanceKey(runtime.profile.id),
+        tabs: current.tabs,
+      });
     }
     return current;
   }
