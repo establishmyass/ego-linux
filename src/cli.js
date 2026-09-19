@@ -9,7 +9,7 @@
  * stop, doctor.
  */
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { installEgoLinuxBridge, VERSION } from "./native.js";
@@ -21,6 +21,7 @@ import {
   importChromeProfile,
   installRoot,
   listProfiles,
+  resolveProfile,
 } from "./chromium.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -118,6 +119,8 @@ function parseFlags(args) {
 async function runNodejs(args) {
   const flags = parseFlags(args);
   const sdkPath = resolveSdkPath(flags.sdkPath);
+  // The bridge derives the browser-instance key from the live browser itself
+  // (a pre-launch read can pick up a stale DevToolsActivePort).
   const bridge = await installEgoLinuxBridge({
     profileId: flags.profile,
     headless: flags.headless,
@@ -128,6 +131,7 @@ async function runNodejs(args) {
   // process.ppid, which assumes macOS's long-lived launcher. Point that at the
   // Chromium instance instead: a reused Space keeps its page labels while the
   // browser lives and starts fresh when the browser restarts.
+  const profile = resolveProfile(flags.profile);
   const instanceKey = browserInstanceKey(flags.profile);
   if (instanceKey) {
     Object.defineProperty(process, "ppid", {
@@ -135,6 +139,15 @@ async function runNodejs(args) {
       configurable: true,
       enumerable: true,
     });
+  }
+  if (!process.env.EGO_BROWSER_STATE_DIR) {
+    // Keep the harness page ledger per profile: its ids are per profile, so a
+    // shared directory would let two profiles collide on space-<id>.json.
+    process.env.EGO_BROWSER_STATE_DIR = join(
+      installRoot(),
+      "harness-state",
+      profile.id,
+    );
   }
   const sdk = await import(pathToFileURL(sdkPath).href);
   let code = 0;

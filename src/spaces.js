@@ -20,9 +20,9 @@ import { readProfileCookies } from "./chromium.js";
 const MAX_RESTORED_TABS = 25;
 const RELOAD_TTL_MS = 1000;
 // Space storage snapshots land in spaces.json, so each level is capped.
-const MAX_STORAGE_ORIGINS = 50;
-const MAX_STORAGE_ENTRIES = 200;
-const MAX_STORAGE_VALUE = 4096;
+export const MAX_STORAGE_ORIGINS = 50;
+export const MAX_STORAGE_ENTRIES = 200;
+export const MAX_STORAGE_VALUE = 4096;
 const STORAGE_READY_TIMEOUT_MS = 5000;
 
 export class SpaceStore {
@@ -729,14 +729,14 @@ export async function ensureSpaceContext(internalCdp, store, space) {
     contextId,
     space,
   );
-  const updated = store.update(space.id, {
+  store.update(space.id, {
     contextId,
     activeTargetId: activeTargetId ?? undefined,
     createdAt: space.createdAt ?? Date.now(),
     restoredTabs: tabs.length,
   });
   store.recordTabs(space.id, tabs);
-  return updated;
+  return store.byId(space.id);
 }
 
 export async function createSpace(internalCdp, store, name) {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -17,6 +18,7 @@ import {
 // Every module reads EGO_LINUX_HOME lazily, so setting it here isolates the
 // whole file from the developer's real profiles.
 process.env.EGO_LINUX_HOME = await mkdtemp(join(tmpdir(), "ego-linux-spaces-"));
+process.env.EGO_BROWSER_STATE_DIR = await mkdtemp(join(tmpdir(), "ego-linux-ledger-"));
 process.env.EGO_LINUX_HEADLESS = "1";
 
 async function removeHome(path) {
@@ -196,6 +198,21 @@ test(
         await afterRestart.detach(session);
         assert.equal(restoredStorage.token, "tok-123");
         assert.equal(restoredStorage.sess, "s-1");
+
+        // The revived Space's page labels point at the restored tabs again.
+        const ledger = JSON.parse(
+          await readFile(
+            join(process.env.EGO_BROWSER_STATE_DIR, `space-${task.id}.json`),
+            "utf8",
+          ),
+        );
+        assert.equal(ledger.initialized, true);
+        const labeled = Object.values(ledger.pages).map((entry) => entry.targetId);
+        assert.ok(labeled.includes(restored.targetId), JSON.stringify(ledger.pages));
+        assert.deepEqual(
+          ledger.usedLabels.sort(),
+          Object.keys(ledger.pages).sort(),
+        );
       });
 
       await t.test("user control pauses and resumes the agent", async () => {

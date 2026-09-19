@@ -14,12 +14,16 @@
  * request ids and sessions can never collide.
  */
 import {
+  browserInstanceKey,
   createProfile,
   ensureBrowser,
   importChromeProfile,
   listProfiles,
   resolveProfile,
 } from "./chromium.js";
+import { statSync } from "node:fs";
+import { join } from "node:path";
+
 import { InternalCdp } from "./cdp.js";
 import {
   buildSnapshot,
@@ -28,12 +32,15 @@ import {
   filterableFrames,
   isFastProbe,
 } from "./snapshot.js";
+import { adoptSpaceLedger } from "./ledger.js";
 import {
   applyPermissionPolicy,
   closeSpace,
   createSpace,
   ensureSpaceContext,
   listContextTargets,
+  MAX_STORAGE_ENTRIES,
+  MAX_STORAGE_VALUE,
   parsePermissionPolicy,
   primeTabStorage,
   readOriginStorage,
@@ -42,7 +49,7 @@ import {
   syncCookies,
 } from "./spaces.js";
 
-export const VERSION = "0.9.1";
+export const VERSION = "0.10.0";
 
 export const EGO_CODES = Object.freeze({
   BROWSER_UNAVAILABLE: "EGO_BROWSER_UNAVAILABLE",
@@ -95,6 +102,39 @@ const CDP_TARGET_EVENTS = new Set([
   "Target.targetInfoChanged",
 ]);
 
+const STORAGE_CAPTURE_INTERVAL_MS = 5000;
+
+/** Page-side read that never ships more than the registry is allowed to keep. */
+const STORAGE_READ_EXPRESSION = `(() => {
+  try {
+    const cap = ${MAX_STORAGE_VALUE};
+    const max = ${MAX_STORAGE_ENTRIES};
+    const take = (store) => {
+      const out = [];
+      for (let index = 0; index < store.length && out.length < max; index += 1) {
+        const key = store.key(index);
+        const value = store.getItem(key);
+        if (typeof value === "string" && value.length <= cap) out.push([key, value]);
+      }
+      return out;
+    };
+    return { local: take(localStorage), session: take(sessionStorage) };
+  } catch {
+    return null;
+  }
+})()`;
+
+function cookieJarMtime(profile) {
+  for (const relative of ["Default/Network/Cookies", "Default/Cookies"]) {
+    try {
+      return statSync(join(profile.chromeDir, relative)).mtimeMs;
+    } catch {
+      // Try the next jar location.
+    }
+  }
+  return 0;
+}
+
 function egoError(message, error_code) {
   return { error: message, error_code };
 }
@@ -136,6 +176,8 @@ export class EgoLinuxBridge {
   #storageCache = new Map();
   #storageSources = new Map();
   #permissionPolicy = null;
+  #instanceKey = null;
+  #storageCapturedAt = new Map();
 
   constructor(options = {}) {
     this.#defaultProfileId = options.profileId;
@@ -147,6 +189,7 @@ export class EgoLinuxBridge {
     this.#permissionPolicy = parsePermissionPolicy(
       options.permissions ?? process.env.EGO_LINUX_PERMISSIONS,
     );
+    this.#instanceKey = options.instanceKey ?? null;
   }
 
   get ego() {
@@ -289,7 +332,7 @@ export class EgoLinuxBridge {
         );
         if (targets.length === 0) continue;
         runtime.store.recordTabs(space.id, targets);
-        await this.#captureStorage(runtime, space, targets);
+        await this.#captureStorage(runtime, space, targets, { force: true });
       }
       runtime.store.saveSync();
       results.push({ profileId: profile.id });
@@ -319,21 +362,26 @@ export class EgoLinuxBridge {
     return entries;
   }
 
-  /** Snapshot each tab's localStorage into the Space registry. */
-  async #captureStorage(runtime, space, targets) {
+  /**
+   * Snapshot each tab's localStorage/sessionStorage into the Space registry.
+   * Reads are capped inside the page (entry count and value size) so a site
+   * that stores megabytes cannot make every snapshot slow, and repeat captures
+   * for the same tab are throttled; `flushTabs` forces them.
+   */
+  async #captureStorage(runtime, space, targets, { force = false } = {}) {
     for (const target of targets) {
       const origin = storageOrigin(target.url);
       if (!origin) continue;
+      const key = `${space.id}:${target.targetId}`;
+      const last = this.#storageCapturedAt.get(key) || 0;
+      if (!force && Date.now() - last < STORAGE_CAPTURE_INTERVAL_MS) continue;
+      this.#storageCapturedAt.set(key, Date.now());
       let sessionId;
       try {
         sessionId = await runtime.internalCdp.attach(target.targetId);
         const { result } = await runtime.internalCdp.send(
           "Runtime.evaluate",
-          {
-            expression:
-              "(() => { try { return { local: Object.entries(localStorage), session: Object.entries(sessionStorage) } } catch { return null } })()",
-            returnByValue: true,
-          },
+          { expression: STORAGE_READ_EXPRESSION, returnByValue: true },
           sessionId,
         );
         const value = result?.value;
@@ -581,17 +629,30 @@ export class EgoLinuxBridge {
     taskSpaces.sort((left, right) => left.id - right.id);
     const running = [...this.#runtimes.values()];
     for (const runtime of running) {
-      const live = new Map();
-      for (const space of runtime.store.list()) {
-        const targets = await listContextTargets(
-          runtime.internalCdp,
-          space.contextId,
+      const spaces = runtime.store.list();
+      if (spaces.length === 0) continue;
+      // One listing per profile: a `Target.getTargets` per Space made this
+      // scale with the number of Spaces in every `taskSpace()` call.
+      const titlesByContext = new Map();
+      try {
+        const { targetInfos = [] } = await runtime.internalCdp.send(
+          "Target.getTargets",
         );
-        live.set(space.id, targets.map((target) => target.title).filter(Boolean));
+        for (const info of targetInfos) {
+          if (info.type !== "page" || !info.browserContextId || !info.title) continue;
+          const titles = titlesByContext.get(info.browserContextId) || [];
+          titles.push(info.title);
+          titlesByContext.set(info.browserContextId, titles);
+        }
+      } catch {
+        // Titles are decoration; listing Spaces must not fail on a read error.
       }
+      const titlesBySpace = new Map(
+        spaces.map((space) => [space.id, titlesByContext.get(space.contextId)]),
+      );
       for (const space of taskSpaces) {
         if (space.profileId !== runtime.profile.id) continue;
-        const titles = live.get(space.id);
+        const titles = titlesBySpace.get(space.id);
         if (titles?.length) space.recentTabTitles = titles;
       }
     }
@@ -694,8 +755,15 @@ export class EgoLinuxBridge {
     if (space.ownership !== "agent") return controlError();
     const live = await this.#ensureContext(runtime, space);
     // A new tab is the natural moment to pull in logins the profile gained
-    // after this Space was created.
-    await syncCookies(runtime.internalCdp, live.contextId);
+    // after this Space was created — but only when the profile jar changed.
+    const jarStamp = cookieJarMtime(runtime.profile);
+    if (jarStamp === 0 || live.cookieSyncMtime !== jarStamp) {
+      const added = await syncCookies(runtime.internalCdp, live.contextId);
+      runtime.store.update(live.id, {
+        cookieSyncMtime: jarStamp,
+        seededCookies: added,
+      });
+    }
     // Opt-in: seed the origin's localStorage from the profile before the page
     // boots, using a bootstrap script instead of a second load.
     const origin = storageOrigin(url);
@@ -913,16 +981,30 @@ export class EgoLinuxBridge {
       runtime.store,
       space,
     );
+    const revived = live.contextId !== space.contextId;
+    let current = live;
     if (this.#permissionPolicy && live.permissions !== this.#permissionPolicy.raw) {
       await applyPermissionPolicy(
         runtime.internalCdp,
         live.contextId,
         this.#permissionPolicy,
       ).catch(() => 0);
-      runtime.store.update(live.id, { permissions: this.#permissionPolicy.raw });
-      return runtime.store.byId(live.id);
+      current = runtime.store.update(live.id, {
+        permissions: this.#permissionPolicy.raw,
+      });
     }
-    return live;
+    if (revived && current.tabs?.length > 0) {
+      // Point the harness page labels at the tabs we just restored, otherwise
+      // the next `taskSpace(name).page('p1')` finds an empty ledger. The
+      // instance key falls back to the live browser so embedded hosts work too.
+      adoptSpaceLedger({
+        spaceId: current.id,
+        instanceKey:
+          this.#instanceKey ?? browserInstanceKey(runtime.profile.id),
+        tabs: current.tabs,
+      });
+    }
+    return current;
   }
 
   /** Context of the selected Space, or null when nothing is selected. */

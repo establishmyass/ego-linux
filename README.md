@@ -167,6 +167,11 @@ EGO_LINUX_HEADLESS=1 npm run e2e
   (USB/serial/HID/Bluetooth) have no CDP setter and are reported when asked for.
   Detecting a prompt (or a manual takeover) is not possible over CDP at all —
   that is what `handoff`/`takeover` and this policy are for.
+- **A Space revives into the harness unchanged.** After a browser restart the
+  restored tabs are written back into the harness page ledger, so
+  `taskSpace(name).page('p1')` still resolves instead of failing with "page
+  label not found". The ledger lives under `<data dir>/harness-state/<profile>`
+  so two profiles cannot collide on `space-<id>.json`.
 - **Page labels survive CLI runs.** The harness scopes its page ledger to a
   browser instance derived from `process.ppid` (macOS's long-lived launcher);
   the CLI points that at the Chromium instance instead, so
@@ -224,8 +229,14 @@ Measured warm, headless, on Chromium 153 (the CLI round trip is extra):
 | 500 buttons, 503 lines | ≈110 ms (≈0.2 ms/node) |
 | 8 same-process iframes, 339 lines | ≈45 ms |
 | cross-origin OOPIF host | ≈13 ms |
+| page holding 2.8 MB of localStorage | ≈15 ms first, ≈5 ms after |
+| per-invocation fixed cost (`ego-browser -e 0`) | ≈65 ms |
+| cold run including Chromium launch | ≈0.5 s |
 
-Every snapshot re-reads the accessibility tree from the live document — one
+The storage capture reads at most 200 entries per store and skips values over
+4 KB **inside the page**, and repeats are throttled to once per 5 s per tab
+(`stop`/`sync` always capture), so a storage-heavy SPA cannot tax every
+snapshot. Every snapshot re-reads the accessibility tree from the live document — one
 parallel fetch per frame, then owner and viewport lookups in parallel — so there
 is no cache to invalidate. A viewport snapshot additionally asks `DOMSnapshot`
 for layout bounds, and each snapshot folds the active tab's storage into the

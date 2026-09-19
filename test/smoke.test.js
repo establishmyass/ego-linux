@@ -112,10 +112,23 @@ test(
         const page = task.page("p1");
         const tree = await page.snapshot({ scope: "full_page" });
         console.log("SECOND " + (await page.url()) + " " + tree.includes("Reuse"));
-        await completeTaskSpace("reuse", { keep: false });
         `,
       );
       assert.match(second, /SECOND http:\/\/127\.0\.0\.1:\d+\/ true/, second);
+
+      // A browser restart revives the Space; the bridge re-adopts the harness
+      // ledger so the same label still resolves in a later run.
+      await runCli(home, "", "stop").catch(() => {});
+      const third = await runCli(
+        home,
+        `
+        const task = await taskSpace("reuse");
+        const page = task.page("p1");
+        console.log("THIRD " + (await page.url()));
+        await completeTaskSpace("reuse", { keep: false });
+        `,
+      );
+      assert.match(third, /THIRD http:\/\/127\.0\.0\.1:\d+\//, third);
     } finally {
       await new Promise((done) => server.close(done));
       await runCli(home, "", "stop").catch(() => {});
