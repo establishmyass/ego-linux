@@ -31,9 +31,10 @@ not imports.
 
 ## Read the API guide before a non-trivial task
 
-The canonical ego-browser skill ships next to the SDK bundle the bridge drives:
-
-    /home/me/Developments/ego-lite/package/ego-browser/dist/out/ego-browser/SKILL.md
+The canonical ego-browser skill ships next to the SDK bundle the bridge drives.
+`ego-browser doctor` prints both paths (`sdkBundle`, `apiGuide`); the guide is
+`<sdkBundle dir>/ego-browser/SKILL.md` (in this workspace:
+`~/Developments/ego-lite/package/ego-browser/dist/out/ego-browser/SKILL.md`).
 
 That file is the single source of truth for the TaskSpace/Page/mouse/keyboard
 API, `@ref` and `loc=` selector rules, waits, screenshots, and the deliberate

@@ -237,6 +237,14 @@ async function runDoctor() {
   } catch (error) {
     chromium = `not found: ${error.message}`;
   }
+  let sdkBundle = null;
+  let apiGuide = null;
+  try {
+    sdkBundle = resolveSdkPath(undefined);
+    apiGuide = resolve(dirname(sdkBundle), "ego-browser", "SKILL.md");
+  } catch (error) {
+    sdkBundle = `not found: ${error.message}`;
+  }
   process.stdout.write(
     `${JSON.stringify(
       {
@@ -244,6 +252,8 @@ async function runDoctor() {
         node: process.version,
         chromium,
         dataDir: installRoot(),
+        sdkBundle,
+        apiGuide,
         profiles,
       },
       null,
