@@ -108,22 +108,7 @@ test(
       const second = await runCli(
         home,
         `
-        const fs = await import("node:fs");
         const task = await taskSpace("reuse");
-        const ledgerPath = process.env.EGO_BROWSER_STATE_DIR + "/space-" + task.id + ".json";
-        const read = () => fs.existsSync(ledgerPath) ? JSON.parse(fs.readFileSync(ledgerPath, "utf8")) : null;
-        const before = read();
-        let listError = null;
-        try { await listTabs(); } catch (error) { listError = error.message; }
-        const after = read();
-        console.log("DIAG " + JSON.stringify({
-          ppid: process.ppid,
-          dir: process.env.EGO_BROWSER_STATE_DIR,
-          id: task.id,
-          before: before && { instance: before.browserInstanceId, pages: Object.keys(before.pages), used: before.usedLabels },
-          listError,
-          after: after && { instance: after.browserInstanceId, pages: Object.keys(after.pages), used: after.usedLabels },
-        }));
         const page = task.page("p1");
         const tree = await page.snapshot({ scope: "full_page" });
         console.log("SECOND " + (await page.url()) + " " + tree.includes("Reuse"));
