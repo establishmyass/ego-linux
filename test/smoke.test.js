@@ -95,18 +95,10 @@ test(
       const first = await runCli(
         home,
         `
-        const fs = await import("node:fs");
         const task = await taskSpace("reuse");
         const page = task.page("p1");
         await page.goto("http://127.0.0.1:${port}/", { timeout: 30000 });
-        const ledgerPath = process.env.EGO_BROWSER_STATE_DIR + "/space-" + task.id + ".json";
         console.log("FIRST " + (await page.url()));
-        console.log("DIAG1 " + JSON.stringify({
-          ppid: process.ppid,
-          dir: process.env.EGO_BROWSER_STATE_DIR,
-          files: fs.readdirSync(process.env.EGO_BROWSER_STATE_DIR),
-          ledger: fs.existsSync(ledgerPath) ? fs.readFileSync(ledgerPath, "utf8").slice(0, 240) : "missing",
-        }));
         `,
       );
       assert.match(first, /FIRST http:\/\/127\.0\.0\.1:/, first);
@@ -116,15 +108,7 @@ test(
       const second = await runCli(
         home,
         `
-        const fs = await import("node:fs");
         const task = await taskSpace("reuse");
-        const ledgerPath = process.env.EGO_BROWSER_STATE_DIR + "/space-" + task.id + ".json";
-        console.log("DIAG2 " + JSON.stringify({
-          ppid: process.ppid,
-          id: task.id,
-          files: fs.readdirSync(process.env.EGO_BROWSER_STATE_DIR),
-          ledger: fs.existsSync(ledgerPath) ? fs.readFileSync(ledgerPath, "utf8").slice(0, 240) : "missing",
-        }));
         const page = task.page("p1");
         const tree = await page.snapshot({ scope: "full_page" });
         console.log("SECOND " + (await page.url()) + " " + tree.includes("Reuse"));

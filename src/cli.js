@@ -132,7 +132,7 @@ async function runNodejs(args) {
   // Chromium instance instead: a reused Space keeps its page labels while the
   // browser lives and starts fresh when the browser restarts.
   const profile = resolveProfile(flags.profile);
-  const instanceKey = browserInstanceKey(flags.profile);
+  const instanceKey = bridge.instanceKey(flags.profile);
   if (instanceKey) {
     Object.defineProperty(process, "ppid", {
       value: instanceKey,

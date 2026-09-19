@@ -155,12 +155,21 @@ export function resolveProfile(profileId) {
  * launcher's pid plays that role, here the Chromium instance does, so a reused
  * Space keeps its page labels while that browser lives and resets on restart.
  */
+/** Instance id carried by a `/devtools/browser/<uuid>` WebSocket URL. */
+export function instanceKeyFromUrl(url) {
+  if (typeof url !== "string") return null;
+  const match = /\/devtools\/browser\/([^/]+)/.exec(url);
+  return match ? match[1] : null;
+}
+
+/**
+ * Identity of the running browser instance. Prefer the URL this process
+ * actually connected with (`instanceKeyFromUrl`); the port file read is only a
+ * fallback because Chrome can still be writing it.
+ */
 export function browserInstanceKey(profileId) {
   const profile = resolveProfile(profileId);
-  const url = devtoolsWsUrl(profile);
-  if (!url) return null;
-  const match = /\/devtools\/browser\/([^/]+)/.exec(url);
-  return match ? match[1] : url;
+  return instanceKeyFromUrl(devtoolsWsUrl(profile));
 }
 
 export function chromiumBinary() {
@@ -316,7 +325,12 @@ export async function ensureBrowser(profileId, options = {}) {
     }
   }
   const internalConnection = await connectWithRetry(url);
-  const record = { profile, public: publicConnection, internal: internalConnection };
+  const record = {
+    profile,
+    public: publicConnection,
+    internal: internalConnection,
+    url,
+  };
   connections.set(profile.id, record);
   publicConnection.onClose(() => {
     if (connections.get(profile.id) === record) connections.delete(profile.id);

@@ -18,6 +18,7 @@ import {
   createProfile,
   ensureBrowser,
   importChromeProfile,
+  instanceKeyFromUrl,
   listProfiles,
   resolveProfile,
 } from "./chromium.js";
@@ -159,6 +160,7 @@ class ProfileRuntime {
     this.profile = profile;
     this.public = publicConnection;
     this.internal = internalConnection;
+    this.url = options.url;
     this.internalCdp = new InternalCdp(internalConnection);
     this.store = new SpaceStore(profile);
     this.headless = options.headless;
@@ -230,6 +232,17 @@ export class EgoLinuxBridge {
       runtime.internal.close();
     }
     this.#runtimes.clear();
+  }
+
+  /**
+   * Browser-instance id for a profile: taken from the connection this process
+   * is holding, never from a port file another process may be rewriting.
+   */
+  instanceKey(profileId) {
+    const runtime = this.#runtimes.get(resolveProfile(profileId).id);
+    return (
+      instanceKeyFromUrl(runtime?.url) ?? browserInstanceKey(profileId)
+    );
   }
 
   /** Synchronous registry flush, safe from `process.on("exit")`. */
@@ -419,7 +432,7 @@ export class EgoLinuxBridge {
       profile,
       publicConnection,
       internalConnection,
-      { headless: this.#headless },
+      { headless: this.#headless, url: connections.url },
     );
     this.#runtimes.set(profile.id, runtime);
     await this.#wire(runtime);
@@ -1003,7 +1016,7 @@ export class EgoLinuxBridge {
     // id instead of the local `revived` flag keeps this correct when a stopped
     // browser is still shutting down and the next run briefly reconnects to it.
     const instanceKey =
-      this.#instanceKey ?? browserInstanceKey(runtime.profile.id);
+      this.#instanceKey ?? this.instanceKey(runtime.profile.id);
     if (instanceKey && current.tabs?.length > 0) {
       const lastCheck = this.#ledgerCheckedAt.get(current.id) || 0;
       if (Date.now() - lastCheck > LEDGER_CHECK_INTERVAL_MS) {
