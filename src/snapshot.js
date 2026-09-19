@@ -439,13 +439,7 @@ export async function collectAccessibility(internalCdp, targetId) {
   const walk = async (sessionId, node, parentFrameId) => {
     const frameId = node.frame.id;
     const standalone = frameId !== rootFrameId && standaloneFrames.has(frameId);
-    const frame = {
-      frameId,
-      parentFrameId,
-      sessionId,
-      standalone,
-      ax: await loadTree(sessionId, standalone ? null : frameId),
-    };
+    const frame = { frameId, parentFrameId, sessionId, standalone, ax: null };
     frames.set(frameId, frame);
     for (const child of node.childFrames || []) {
       const childId = child.frame.id;
@@ -499,22 +493,36 @@ export async function collectAccessibility(internalCdp, targetId) {
     pending = next;
   }
 
-  const ownerToFrame = new Map();
-  for (const frame of frames.values()) {
-    if (!frame.parentFrameId) continue;
-    const parent = frames.get(frame.parentFrameId);
-    const sessionId = parent?.sessionId ?? mainSessionId;
-    try {
-      const { backendNodeId } = await internalCdp.send(
-        "DOM.getFrameOwner",
-        { frameId: frame.frameId },
-        sessionId,
+  // One round trip per frame, in parallel: an iframe-heavy page would otherwise
+  // pay the CDP latency serially.
+  await Promise.all(
+    [...frames.values()].map(async (frame) => {
+      frame.ax = await loadTree(
+        frame.sessionId,
+        frame.standalone ? null : frame.frameId,
       );
-      if (backendNodeId) ownerToFrame.set(backendNodeId, frame.frameId);
-    } catch {
-      // A frame without a resolvable owner (or a raced navigation) is skipped.
-    }
-  }
+    }),
+  );
+
+  const ownerToFrame = new Map();
+  await Promise.all(
+    [...frames.values()]
+      .filter((frame) => frame.parentFrameId)
+      .map(async (frame) => {
+        const parent = frames.get(frame.parentFrameId);
+        const sessionId = parent?.sessionId ?? mainSessionId;
+        try {
+          const { backendNodeId } = await internalCdp.send(
+            "DOM.getFrameOwner",
+            { frameId: frame.frameId },
+            sessionId,
+          );
+          if (backendNodeId) ownerToFrame.set(backendNodeId, frame.frameId);
+        } catch {
+          // A frame without a resolvable owner (or a raced navigation) is skipped.
+        }
+      }),
+  );
 
   return { mainSessionId, rootFrameId, frames, ownerToFrame, attached };
 }

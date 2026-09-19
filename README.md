@@ -203,6 +203,23 @@ The three failures are environment-specific, not bridge defects:
   macOS-only (`clipboard.ts` spawns JXA's NSPasteboard host and throws on other
   platforms). Use `page.keyboard.insertText()` on Linux.
 
+## Performance
+
+Measured warm, headless, on Chromium 153 (the CLI round trip is extra):
+
+| page | snapshot |
+|---|---|
+| fixture page, 104 tree lines | 15–30 ms |
+| 500 buttons, 503 lines | ≈110 ms (≈0.2 ms/node) |
+| 8 same-process iframes, 339 lines | ≈45 ms |
+| cross-origin OOPIF host | ≈13 ms |
+
+Every snapshot re-reads the accessibility tree from the live document — one
+parallel fetch per frame, then owner and viewport lookups in parallel — so there
+is no cache to invalidate. A viewport snapshot additionally asks `DOMSnapshot`
+for layout bounds, and each snapshot folds the active tab's storage into the
+Space registry.
+
 ## Files
 
 ```text
@@ -231,8 +248,10 @@ collide or leak between them.
   a permission policy (`--permissions`) and explicit `handoff`/`takeover`
   instead.
 - The snapshot is an AX-tree reconstruction: stable locators are `role+name`
-  and `href`, `includeActionMarks` is a locator hint rather than the native
-  mark, and each snapshot re-reads every frame (no caching).
+  and `href` (CSS paths built from DOMSnapshot attributes would add a second,
+  less stable locator family), and `includeActionMarks` is a locator hint rather
+  than the native mark. There is no snapshot cache by design: every call reads
+  the live tree at roughly 0.2 ms per node.
 - `import-chrome` is a manual, explicit command: it copies cookies, login data,
   preferences, bookmarks and localStorage, and never uploads anything.
 - No macOS `upgrade`/autostart commands: this is the browser bridge, not an
