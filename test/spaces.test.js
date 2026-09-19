@@ -8,7 +8,11 @@ import test from "node:test";
 import { closeBrowser, ensureBrowser, listProfiles } from "../src/chromium.js";
 import { InternalCdp } from "../src/cdp.js";
 import { installEgoLinuxBridge } from "../src/native.js";
-import { listContextTargets, SpaceStore } from "../src/spaces.js";
+import {
+  listContextTargets,
+  parsePermissionPolicy,
+  SpaceStore,
+} from "../src/spaces.js";
 
 // Every module reads EGO_LINUX_HOME lazily, so setting it here isolates the
 // whole file from the developer's real profiles.
@@ -35,6 +39,16 @@ async function waitFor(condition, message, timeoutMs = 8000) {
   }
   throw new Error(message);
 }
+
+test("permission policies parse and reject unknown shapes", () => {
+  assert.equal(parsePermissionPolicy(undefined), null);
+  assert.deepEqual(parsePermissionPolicy("deny").setting, "denied");
+  const grant = parsePermissionPolicy("grant:geolocation,camera");
+  assert.equal(grant.setting, "granted");
+  assert.deepEqual(grant.names, ["geolocation", "camera"]);
+  assert.throws(() => parsePermissionPolicy("nonsense"), /invalid permissions policy/);
+  assert.throws(() => parsePermissionPolicy("grant:usb"), /no supported permission/);
+});
 
 test(
   "spaces inherit logins, survive a browser restart and honor user control",
@@ -291,6 +305,40 @@ test(
         await relaunched.ego.useTaskSpace(other.id);
         await relaunched.ego.closeTaskSpace();
         relaunched.ego.useTaskSpace(task.id);
+      });
+
+      await t.test("a permission policy applies to a new Space", async () => {
+        const guarded = await installEgoLinuxBridge({
+          headless: true,
+          permissions: "deny",
+        });
+        try {
+          const space = await guarded.ego.createTaskSpace("permissions");
+          guarded.ego.useTaskSpace(space.id);
+          const tab = await guarded.ego.createTab(`${base}/permissions`);
+          const source = new InternalCdp(
+            (await ensureBrowser(profileId, { headless: true })).internal,
+          );
+          const session = await source.attach(tab.targetId);
+          const { result } = await source.send(
+            "Runtime.evaluate",
+            {
+              expression:
+                "(async () => { const out = {}; for (const n of ['geolocation','notifications','camera','microphone','clipboard-read']) { try { out[n] = (await navigator.permissions.query({ name: n })).state } catch { out[n] = 'unsupported' } } return out })()",
+              awaitPromise: true,
+              returnByValue: true,
+            },
+            session,
+          );
+          await source.detach(session);
+          const denied = ["geolocation", "notifications", "camera", "microphone"];
+          for (const name of denied) {
+            assert.equal(result?.value?.[name], "denied", `${name}: ${JSON.stringify(result?.value)}`);
+          }
+          await guarded.ego.closeTaskSpace();
+        } finally {
+          guarded.dispose();
+        }
       });
 
       await t.test("opt-in profile storage seeding reaches a new Space", async () => {

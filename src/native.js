@@ -29,10 +29,12 @@ import {
   isFastProbe,
 } from "./snapshot.js";
 import {
+  applyPermissionPolicy,
   closeSpace,
   createSpace,
   ensureSpaceContext,
   listContextTargets,
+  parsePermissionPolicy,
   primeTabStorage,
   readOriginStorage,
   SpaceStore,
@@ -40,7 +42,7 @@ import {
   syncCookies,
 } from "./spaces.js";
 
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";
 
 export const EGO_CODES = Object.freeze({
   BROWSER_UNAVAILABLE: "EGO_BROWSER_UNAVAILABLE",
@@ -133,6 +135,7 @@ export class EgoLinuxBridge {
   #syncStorage = false;
   #storageCache = new Map();
   #storageSources = new Map();
+  #permissionPolicy = null;
 
   constructor(options = {}) {
     this.#defaultProfileId = options.profileId;
@@ -141,6 +144,9 @@ export class EgoLinuxBridge {
     this.#unsafeCdp = process.env.EGO_LINUX_UNSAFE_CDP === "1";
     this.#syncStorage =
       options.syncStorage ?? process.env.EGO_LINUX_SYNC_STORAGE === "1";
+    this.#permissionPolicy = parsePermissionPolicy(
+      options.permissions ?? process.env.EGO_LINUX_PERMISSIONS,
+    );
   }
 
   get ego() {
@@ -255,11 +261,7 @@ export class EgoLinuxBridge {
       for (const space of spaces) {
         const target = runtime.store.byId(space.id);
         if (!target) continue;
-        const live = await ensureSpaceContext(
-          runtime.internalCdp,
-          runtime.store,
-          target,
-        );
+        const live = await this.#ensureContext(runtime, target);
         const added = await syncCookies(runtime.internalCdp, live.contextId);
         results.push({
           spaceId: live.id,
@@ -621,6 +623,15 @@ export class EgoLinuxBridge {
       runtime.store,
       name,
     );
+    if (this.#permissionPolicy) {
+      await applyPermissionPolicy(
+        runtime.internalCdp,
+        space.contextId,
+        this.#permissionPolicy,
+      ).catch(() => 0);
+      runtime.store.update(space.id, { permissions: this.#permissionPolicy.raw });
+      await runtime.store.save();
+    }
     this.#selectedId = space.id;
     return { taskId: space.name, id: space.id, name: space.name };
   }
@@ -640,7 +651,7 @@ export class EgoLinuxBridge {
       runtime.store.reloadIfStale(0);
       const found = runtime.store.byId(id);
       if (!found) break;
-      const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, found);
+      const live = await this.#ensureContext(runtime, found);
       const updated = runtime.store.update(live.id, {
         ownership: "agent",
         ...(name ? { name } : {}),
@@ -681,7 +692,7 @@ export class EgoLinuxBridge {
     if (selected.error) return selected;
     const { runtime, space } = selected;
     if (space.ownership !== "agent") return controlError();
-    const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, space);
+    const live = await this.#ensureContext(runtime, space);
     // A new tab is the natural moment to pull in logins the profile gained
     // after this Space was created.
     await syncCookies(runtime.internalCdp, live.contextId);
@@ -727,7 +738,7 @@ export class EgoLinuxBridge {
   async #listTabs(runtime, space) {
     if (space.ownership !== "agent") return controlError();
     // A Space whose browser died comes back with its recorded tabs here.
-    const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, space);
+    const live = await this.#ensureContext(runtime, space);
     const targets = await listContextTargets(runtime.internalCdp, live.contextId);
     runtime.store.recordTabs(live.id, targets);
     if (runtime.store.dirty) await runtime.store.save();
@@ -769,7 +780,7 @@ export class EgoLinuxBridge {
     }
     // Revive a Space whose browser died before reading it, so a snapshot after
     // a restart sees the restored tabs instead of an empty workspace.
-    const live = await ensureSpaceContext(runtime.internalCdp, runtime.store, space);
+    const live = await this.#ensureContext(runtime, space);
     const targets = await listContextTargets(runtime.internalCdp, live.contextId);
     runtime.store.recordTabs(live.id, targets);
     const targetId = this.#activeTarget(live, targets);
@@ -889,6 +900,29 @@ export class EgoLinuxBridge {
         error_code: EGO_CODES.CDP_SEND_FAILED,
       });
     }
+  }
+
+  /**
+   * Revive a Space if needed and make sure its context carries the configured
+   * permission policy. The policy is recorded so a running Space is only
+   * touched when it actually changed.
+   */
+  async #ensureContext(runtime, space) {
+    const live = await ensureSpaceContext(
+      runtime.internalCdp,
+      runtime.store,
+      space,
+    );
+    if (this.#permissionPolicy && live.permissions !== this.#permissionPolicy.raw) {
+      await applyPermissionPolicy(
+        runtime.internalCdp,
+        live.contextId,
+        this.#permissionPolicy,
+      ).catch(() => 0);
+      runtime.store.update(live.id, { permissions: this.#permissionPolicy.raw });
+      return runtime.store.byId(live.id);
+    }
+    return live;
   }
 
   /** Context of the selected Space, or null when nothing is selected. */

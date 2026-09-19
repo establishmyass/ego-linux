@@ -35,6 +35,7 @@ Usage:
   JS
 
   ego-browser nodejs -e 'console.log(await taskSpace("demo").page("p1").url())'
+  ego-browser nodejs --permissions deny <<'JS' … JS
 
   ego-browser profiles                     list profiles
   ego-browser import-chrome [profileId]    copy Chrome logins/cookies into a profile
@@ -52,6 +53,7 @@ Environment:
   EGO_LINUX_CHROMIUM    Chromium binary
   EGO_LINUX_HEADLESS=1      run the browser headless
   EGO_LINUX_SYNC_STORAGE=1  seed new tabs with the profile's localStorage
+  EGO_LINUX_PERMISSIONS     permission policy, e.g. deny or grant:geolocation
   EGO_LINUX_UNSAFE_CDP=1    disable the per-Space CDP policy (debugging)
   EGO_BROWSER_SDK           default SDK bundle path
 `;
@@ -83,6 +85,7 @@ function parseFlags(args) {
     profile: undefined,
     headless: undefined,
     syncStorage: undefined,
+    permissions: undefined,
     eval: undefined,
   };
   for (let index = 0; index < args.length; index += 1) {
@@ -95,6 +98,10 @@ function parseFlags(args) {
       flags.headless = true;
     } else if (arg === "--sync-storage") {
       flags.syncStorage = true;
+    } else if (arg === "--permissions") {
+      flags.permissions = args[++index];
+    } else if (arg.startsWith("--permissions=")) {
+      flags.permissions = arg.slice("--permissions=".length);
     } else if (arg === "-e" || arg === "--eval") {
       flags.eval = args[++index];
     } else if (arg === "-h" || arg === "--help") {
@@ -114,6 +121,7 @@ async function runNodejs(args) {
     profileId: flags.profile,
     headless: flags.headless,
     syncStorage: flags.syncStorage,
+    permissions: flags.permissions,
   });
   const sdk = await import(pathToFileURL(sdkPath).href);
   let code = 0;

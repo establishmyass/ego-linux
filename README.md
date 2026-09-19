@@ -90,7 +90,7 @@ Rules derived from the harness parsers (`snapshot-result.ts`,
 
 ```text
 ego-browser nodejs [--sdk-path <bundle>] [--profile <id>] [--headless]
-                   [--sync-storage] <<'JS' … JS
+                   [--sync-storage] [--permissions <policy>] <<'JS' … JS
   -e '<js>'                              run a script without a heredoc
 ego-browser profiles                     list profiles
 ego-browser import-chrome [profileId]    copy Chrome cookies/logins/bookmarks/localStorage
@@ -109,7 +109,8 @@ agent observes the change on its next call (a hand-off makes mutating bindings
 answer `EGO_TASK_SPACE_USER_IN_CONTROL`, exactly like the native boundary).
 
 Environment: `EGO_LINUX_HOME`, `EGO_LINUX_PROFILE`, `EGO_LINUX_CHROMIUM`,
-`EGO_LINUX_HEADLESS=1`, `EGO_LINUX_SYNC_STORAGE=1`, `EGO_LINUX_UNSAFE_CDP=1`,
+`EGO_LINUX_HEADLESS=1`, `EGO_LINUX_SYNC_STORAGE=1`, `EGO_LINUX_PERMISSIONS`,
+`EGO_LINUX_UNSAFE_CDP=1`,
 `EGO_BROWSER_SDK`, `EGO_LINUX_CHROME_DIR` (source for `import-chrome`).
 
 ### Installing for agents
@@ -158,6 +159,14 @@ EGO_LINUX_HEADLESS=1 npm run e2e
   the page's own scripts — no extra load and no reload. Reading it means loading
   that origin in the profile context, which is why this is off by default and
   cached per process.
+- **Permission prompts can be pre-answered.** `--permissions deny` (or
+  `grant:geolocation,camera`, `deny:notifications`, `grant-all`) sets the
+  policy on every Space context through `Browser.setPermission`, so an agent
+  never stalls on a geolocation/notifications/camera prompt. The descriptors
+  CDP can set are the kebab-case browser permissions; device choosers
+  (USB/serial/HID/Bluetooth) have no CDP setter and are reported when asked for.
+  Detecting a prompt (or a manual takeover) is not possible over CDP at all —
+  that is what `handoff`/`takeover` and this policy are for.
 - **Raw CDP is scoped to the selected Space.** Session commands must belong to
   it, `Target.createTarget` gets its browser context injected,
   `Target.getTargets` and target lifecycle events are filtered to it,
@@ -216,9 +225,11 @@ collide or leak between them.
 - Only cookies sync from the profile into a Space by default. localStorage
   seeding needs `--sync-storage`, because reading it loads the origin in the
   profile context (with that site's real side effects).
-- User control is registry state. There is no in-browser overlay, and Chromium
-  exposes no CDP event for permission prompts or a manual takeover, so those
-  cannot auto-pause the agent the way the patched engine does.
+- User control is registry state. There is no in-browser overlay. Chromium
+  exposes no CDP event for permission prompts or a manual takeover, so the
+  bridge cannot auto-pause the agent the way the patched engine does; it offers
+  a permission policy (`--permissions`) and explicit `handoff`/`takeover`
+  instead.
 - The snapshot is an AX-tree reconstruction: stable locators are `role+name`
   and `href`, `includeActionMarks` is a locator hint rather than the native
   mark, and each snapshot re-reads every frame (no caching).

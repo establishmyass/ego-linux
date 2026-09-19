@@ -448,6 +448,93 @@ async function restoreTabs(internalCdp, contextId, space) {
   return { activeTargetId: activeTargetId ?? null, tabs };
 }
 
+/**
+ * Permission descriptors Chromium accepts through `Browser.setPermission`
+ * (kebab-case, matching `navigator.permissions.query`). Device choosers
+ * (USB/serial/HID/Bluetooth) are not in this list: Chromium exposes no
+ * setter for them.
+ */
+export const SUPPORTED_PERMISSIONS = [
+  "accelerometer",
+  "ambient-light-sensor",
+  "background-sync",
+  "camera",
+  "clipboard-read",
+  "clipboard-write",
+  "display-capture",
+  "geolocation",
+  "gyroscope",
+  "idle-detection",
+  "local-fonts",
+  "magnetometer",
+  "microphone",
+  "midi",
+  "notifications",
+  "nfc",
+  "payment-handler",
+  "screen-wake-lock",
+  "speaker-selection",
+  "storage-access",
+  "top-level-storage-access",
+  "window-management",
+];
+
+/**
+ * Parse a permission policy for Space contexts: `deny`, `grant-all`,
+ * `grant:a,b`, or `deny:a,b`.
+ */
+export function parsePermissionPolicy(raw) {
+  const value = String(raw ?? "").trim();
+  if (!value) return null;
+  if (value === "deny" || value === "grant-all") {
+    return {
+      setting: value === "deny" ? "denied" : "granted",
+      names: SUPPORTED_PERMISSIONS,
+      raw: value,
+    };
+  }
+  const match = /^(grant|deny):(.+)$/.exec(value);
+  if (!match) {
+    throw new Error(
+      `invalid permissions policy "${value}" (use deny, grant-all, grant:a,b, or deny:a,b)`,
+    );
+  }
+  const requested = match[2].split(",").map((name) => name.trim()).filter(Boolean);
+  const names = requested.filter((name) => SUPPORTED_PERMISSIONS.includes(name));
+  const unknown = requested.filter((name) => !SUPPORTED_PERMISSIONS.includes(name));
+  if (names.length === 0) {
+    throw new Error(`no supported permission in "${value}"`);
+  }
+  if (unknown.length > 0) {
+    // Device choosers cannot be policed by CDP; say so instead of failing.
+    console.error(
+      `[ego-linux] permissions not settable through CDP: ${unknown.join(", ")}`,
+    );
+  }
+  return {
+    setting: match[1] === "grant" ? "granted" : "denied",
+    names,
+    raw: value,
+  };
+}
+
+export async function applyPermissionPolicy(internalCdp, contextId, policy) {
+  let applied = 0;
+  for (const name of policy.names) {
+    try {
+      await internalCdp.send("Browser.setPermission", {
+        permission: { name },
+        setting: policy.setting,
+        browserContextId: contextId,
+      });
+      applied += 1;
+    } catch {
+      // A descriptor this Chromium build does not know is skipped.
+    }
+  }
+  return applied;
+}
+
 export function storageOrigin(url) {
   try {
     const parsed = new URL(url);

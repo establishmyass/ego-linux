@@ -2,7 +2,7 @@
 name: ego-browser-linux
 description: Browser automation on Linux through ego-browser (ego-lite) and a real local Chromium. Use when a task needs to open or drive websites, fill forms, click through logged-in sessions, extract page data, take screenshots, test or dogfood a web app, or verify what a page actually shows. Runs on this machine, inherits the user's imported logins, and leaves the browser running between invocations.
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
   date: "2026-09-18"
 ---
 
@@ -59,6 +59,10 @@ for signatures and uncommon options.
   `ego-browser nodejs --sync-storage …` (or `EGO_LINUX_SYNC_STORAGE=1`) copies
   the profile's localStorage for an origin into a new tab before the page boots.
   Off by default because reading it loads that origin in the profile context.
+- Permission prompts can be pre-answered for the whole run: `ego-browser nodejs
+  --permissions deny …` (or `grant:geolocation,camera`, or `EGO_LINUX_PERMISSIONS`).
+  The bridge cannot *detect* a prompt or a manual takeover — that is what
+  `handoff`/`takeover` and the permission policy are for.
 - Raw CDP (`page.cdp()`, `task.cdp()`) stays inside the current Space: other
   Spaces and the user's own context are invisible and cannot be driven.
 - The user can pause you: `ego-browser handoff <name|id>` gives a Space back,
