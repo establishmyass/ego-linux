@@ -9,10 +9,12 @@ import test from "node:test";
 import { closeBrowser, ensureBrowser, listProfiles } from "../src/chromium.js";
 import { InternalCdp } from "../src/cdp.js";
 import { installEgoLinuxBridge } from "../src/native.js";
+import { collectAccessibility } from "../src/snapshot.js";
 import {
   listContextTargets,
   parsePermissionPolicy,
   SpaceStore,
+  syncCookies,
 } from "../src/spaces.js";
 
 // Every module reads EGO_LINUX_HOME lazily, so setting it here isolates the
@@ -52,6 +54,33 @@ test("permission policies parse and reject unknown shapes", () => {
   assert.throws(() => parsePermissionPolicy("grant:usb"), /no supported permission/);
 });
 
+test("cookie copying falls back to an attached page session", async () => {
+  const cookie = { name: "session", value: "login", domain: "fixture.test", path: "/" };
+  const cleanup = [];
+  const cdp = {
+    async attach(targetId) { assert.equal(targetId, "cookie-page"); return "cookie-session"; },
+    async detach(sessionId) { cleanup.push(sessionId); },
+    async send(method, params, sessionId) {
+      if (method === "Storage.getCookies") return { cookies: params.browserContextId ? [] : [cookie] };
+      if (method === "Storage.setCookies") throw new Error("unsupported method");
+      if (method === "Target.createTarget") {
+        assert.equal(params.browserContextId, "space");
+        return { targetId: "cookie-page" };
+      }
+      if (method === "Network.setCookies") {
+        assert.equal(sessionId, "cookie-session");
+        assert.deepEqual(params.cookies, [cookie]);
+        return {};
+      }
+      assert.equal(method, "Target.closeTarget");
+      cleanup.push(params.targetId);
+      return {};
+    },
+  };
+  assert.equal(await syncCookies(cdp, "space"), 1);
+  assert.deepEqual(cleanup, ["cookie-session", "cookie-page"]);
+});
+
 test(
   "spaces inherit logins, survive a browser restart and honor user control",
   { timeout: 240_000 },
@@ -62,7 +91,19 @@ test(
         response.setHeader("set-cookie", `${url.searchParams.get("c")}=1; Path=/`);
       }
       response.writeHead(200, { "content-type": "text/html" });
-      response.end(`<h1>${url.pathname}</h1><p>${request.headers.cookie || ""}</p>`);
+      if (url.pathname === "/oopif-host") {
+        response.end(`<iframe src="http://localhost:${server.address().port}/private-frame"></iframe>`);
+        return;
+      }
+      if (url.pathname === "/private-frame") {
+        response.end('<button>Other Space secret</button>');
+        return;
+      }
+      response.end(url.pathname === "/frames"
+        ? '<button>Top</button><iframe src="/child-frame"></iframe>'
+        : url.pathname === "/child-frame"
+          ? '<button>Inside frame</button>'
+          : `<h1>${url.pathname}</h1><p>${request.headers.cookie || ""}</p>`);
     });
     await new Promise((done) => server.listen(0, "127.0.0.1", done));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -119,7 +160,92 @@ test(
         assert.ok(recorded.some((tab) => tab.url.includes("/page-b")));
       });
 
-      await t.test("the Space's localStorage is captured before a restart", async () => {
+      await t.test("snapshot subtree requests honor the child frame", async () => {
+        const [task] = await bridge.listSpaces();
+        const frameTask = await bridge.ego.createTaskSpace("frame-subtree");
+        bridge.ego.useTaskSpace(frameTask.id);
+        try {
+          for (const options of [
+            "invalid", [], { scope: "unknown" }, { scope: "subtree" },
+            { scope: "subtree", root: -1 }, { root: 1 }, { frameId: "frame" },
+            { scope: "subtree", root: 1, frameId: 7 },
+            { scope: "subtree", root: 1, frameId: "" },
+          ]) {
+            await assert.rejects(bridge.ego.snapshot(options),
+              error => error.error_code === "EGO_INVALID_ARGUMENT");
+          }
+          await bridge.ego.createTab(`${base}/frames`);
+          let inside;
+          await waitFor(async () => {
+            const full = await bridge.ego.snapshot({ scope: "full_page" });
+            inside = full.refs.find((ref) => ref.name === "Inside frame");
+            return inside?.frameId;
+          }, "child-frame snapshot ref never appeared");
+          const subtree = await bridge.ego.snapshot({
+            scope: "subtree", root: inside.backendNodeId, frameId: inside.frameId,
+          });
+          assert.match(subtree.content, /button "Inside frame"/);
+          assert.ok(!subtree.content.includes('button "Top"'));
+          await assert.rejects(bridge.ego.snapshot({
+            scope: "subtree", root: inside.backendNodeId, frameId: "missing-frame",
+          }), error => error.error_code === "EGO_INVALID_ARGUMENT" && /frameId was not found/.test(error.message));
+          await assert.rejects(bridge.ego.snapshot({
+            scope: "subtree", root: 2147483647, frameId: inside.frameId,
+          }), error => error.error_code === "EGO_INVALID_ARGUMENT" && /was not found in the page content/.test(error.message));
+        } finally {
+          await bridge.ego.closeTaskSpace();
+          bridge.ego.useTaskSpace(task.id);
+        }
+      });
+
+      await t.test("snapshots exclude iframes in another Space", async () => {
+        const [original] = await bridge.listSpaces();
+        const selected = await bridge.ego.createTaskSpace("snapshot-selected");
+        bridge.ego.useTaskSpace(selected.id);
+        const selectedTab = await bridge.ego.createTab(`${base}/selected-page`);
+        const other = await bridge.ego.createTaskSpace("snapshot-private");
+        bridge.ego.useTaskSpace(other.id);
+        try {
+          await bridge.ego.createTab(`${base}/oopif-host`);
+          const privateSpace = new SpaceStore(
+            listProfiles().find(profile => profile.id === profileId),
+          ).byId(other.id);
+          let privateFrame;
+          await waitFor(async () => {
+            const { targetInfos } = await cdp.send("Target.getTargets");
+            privateFrame = targetInfos.find(info => info.type === "iframe" &&
+              info.browserContextId === privateSpace.contextId);
+            return privateFrame;
+          }, "private Space's out-of-process iframe never appeared");
+          const attached = [];
+          const trees = await collectAccessibility({
+            send: cdp.send.bind(cdp),
+            detach: cdp.detach.bind(cdp),
+            attach: async targetId => {
+              attached.push(targetId);
+              return cdp.attach(targetId);
+            },
+          }, selectedTab.targetId);
+          try {
+            assert.ok(!attached.includes(privateFrame.targetId),
+              "snapshot collector attached to another Space's iframe");
+          } finally {
+            for (const sessionId of trees.attached) await cdp.detach(sessionId);
+          }
+          bridge.ego.useTaskSpace(selected.id);
+          const snapshot = await bridge.ego.snapshot({ scope: "full_page" });
+          assert.match(snapshot.content, /selected-page/);
+          assert.ok(!snapshot.content.includes("Other Space secret"), snapshot.content);
+        } finally {
+          bridge.ego.useTaskSpace(other.id);
+          await bridge.ego.closeTaskSpace();
+          bridge.ego.useTaskSpace(selected.id);
+          await bridge.ego.closeTaskSpace();
+          bridge.ego.useTaskSpace(original.id);
+        }
+      });
+
+      await t.test("the Space's storage and login are captured before a restart", async () => {
         const [task] = await bridge.listSpaces();
         const store = new SpaceStore(
           listProfiles().find((profile) => profile.id === profileId),
@@ -137,7 +263,25 @@ test(
           session,
         );
         await cdp.detach(session);
+        await cdp.send("Storage.setCookies", {
+          browserContextId: store.byId(task.id).contextId,
+          cookies: [{ name: "agent-session", value: "agent-login", domain: "127.0.0.1",
+            path: "/", httpOnly: true },
+            { name: "removed-session", value: "old-login", domain: "127.0.0.1", path: "/" }],
+        });
+        assert.ok(!(await profileJar()).includes("agent-session"));
         await bridge.ego.snapshot({ scope: "full_page" });
+        const cookieSession = await cdp.attach(pageB.targetId);
+        try {
+          await cdp.send("Network.deleteCookies", {
+            name: "removed-session", domain: "127.0.0.1", path: "/",
+          }, cookieSession);
+        } finally {
+          await cdp.detach(cookieSession);
+        }
+        await bridge.ego.snapshot({ scope: "full_page" });
+        assert.ok(!JSON.stringify(await bridge.listSpaces()).includes("agent-login"));
+        assert.ok(!JSON.stringify(await bridge.ego.listTaskSpaces()).includes("agent-login"));
         const record = new SpaceStore(
           listProfiles().find((profile) => profile.id === profileId),
         ).byId(task.id);
@@ -175,6 +319,13 @@ test(
           listProfiles().find((profile) => profile.id === profileId),
         );
         const space = store.byId(task.id);
+        const { cookies: restoredCookies } = await afterRestart.send("Storage.getCookies", {
+          browserContextId: space.contextId,
+        });
+        const login = restoredCookies.find(cookie => cookie.name === "agent-session");
+        assert.equal(login?.value, "agent-login");
+        assert.equal(login?.httpOnly, true);
+        assert.ok(!restoredCookies.some(cookie => cookie.name === "removed-session"));
         const restored = (
           await listContextTargets(afterRestart, space.contextId)
         ).find((target) => target.url.includes("/page-b"));

@@ -16,10 +16,14 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.js",
-    "bench": "node bench/bench.mjs"
+    "bench": "node bench/bench.mjs",
+    "compare": "node bench/compare.mjs"
   },
   "engines": {
     "node": ">=22"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "playwright-core": "1.63.0"
+  }
 }

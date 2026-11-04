@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildSnapshot, isFastProbe } from "../src/snapshot.js";
+import { buildSnapshot, collectAccessibility, isFastProbe } from "../src/snapshot.js";
 
 function axNode(nodeId, role, name, options = {}) {
   const node = {
@@ -41,6 +41,87 @@ function collected(frames, ownerToFrame = new Map()) {
 function text(snapshot) {
   return snapshot.content;
 }
+
+test("failed frame collection detaches every session it opened", async () => {
+  for (const failingTarget of ["MAIN", "CHILD"]) {
+    const attached = [];
+    const detached = [];
+    const cdp = {
+      async attach(targetId) { attached.push(targetId); return targetId; },
+      async detach(sessionId) { detached.push(sessionId); },
+      async send(method, params, sessionId) {
+        if (method === "Target.getTargets") return { targetInfos: [
+          { targetId: "MAIN", type: "page", browserContextId: "space" },
+          { targetId: "CHILD", type: "iframe", browserContextId: "space" },
+        ] };
+        assert.equal(method, "Page.getFrameTree");
+        if (sessionId === failingTarget) throw new Error("frame was destroyed");
+        return { frameTree: { frame: { id: "MAIN" },
+          childFrames: [{ frame: { id: "CHILD" } }],
+        } };
+      },
+    };
+    await assert.rejects(collectAccessibility(cdp, "MAIN"), /frame was destroyed/);
+    assert.deepEqual(detached, attached);
+  }
+});
+
+test("frame discovery admits only descendants of the selected page", async () => {
+  for (const contextId of ["space", undefined]) {
+    const targets = [
+      { targetId: "MAIN", type: "page", browserContextId: contextId },
+      { targetId: "CHILD", type: "iframe", browserContextId: contextId },
+      { targetId: "ORPHAN", type: "iframe", browserContextId: contextId, parentId: "OTHER-PAGE" },
+      { targetId: "UNKNOWN", type: "iframe", browserContextId: contextId },
+      { targetId: "FOREIGN", type: "iframe", browserContextId: "other-space" },
+    ];
+    const parents = { CHILD: "MAIN", ORPHAN: "OTHER-PAGE", FOREIGN: "OTHER-PAGE" };
+    const attached = [];
+    const detached = [];
+    const axReads = [];
+    const cdp = {
+      async attach(id) { attached.push(id); return id; },
+      async detach(id) { detached.push(id); },
+      async send(method, params, sessionId) {
+        if (method === "Target.getTargets") return { targetInfos: targets };
+        if (method === "Page.getFrameTree") return {
+          frameTree: { frame: { id: sessionId, parentId: parents[sessionId] } },
+        };
+        if (method === "DOM.getFrameOwner") return { backendNodeId: 7 };
+        assert.equal(method, "Accessibility.getFullAXTree");
+        axReads.push(sessionId);
+        return { nodes: [axNode(1, "RootWebArea", sessionId)] };
+      },
+    };
+    const result = await collectAccessibility(cdp, "MAIN");
+    assert.deepEqual([...result.frames.keys()], ["MAIN", "CHILD"]);
+    assert.equal(result.frames.get("CHILD").parentFrameId, "MAIN");
+    assert.ok(!attached.includes("FOREIGN"));
+    assert.deepEqual(axReads.sort(), ["CHILD", "MAIN"]);
+    assert.deepEqual(detached.sort(), ["ORPHAN", "UNKNOWN"]);
+  }
+});
+
+test("frame discovery resolves a deep parent chain in reverse target order", async () => {
+  const targets = [{ targetId: "MAIN", type: "page", browserContextId: "space" }];
+  for (let depth = 6; depth > 0; depth--) targets.push({
+    targetId: `F${depth}`, type: "iframe", browserContextId: "space",
+    parentFrameId: depth === 1 ? "MAIN" : `F${depth - 1}`,
+  });
+  const cdp = {
+    async attach(id) { return id; },
+    async detach() {},
+    async send(method, params, sessionId) {
+      if (method === "Target.getTargets") return { targetInfos: targets };
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: sessionId } } };
+      if (method === "DOM.getFrameOwner") return { backendNodeId: 7 };
+      assert.equal(method, "Accessibility.getFullAXTree");
+      return { nodes: [axNode(1, "RootWebArea", sessionId)] };
+    },
+  };
+  const result = await collectAccessibility(cdp, "MAIN");
+  assert.deepEqual([...result.frames.keys()], ["MAIN", "F1", "F2", "F3", "F4", "F5", "F6"]);
+});
 
 test("renders roles, names, refs and href locators", () => {
   const main = frame("F1", [
@@ -99,7 +180,7 @@ test("only child-frame refs carry a frameId", () => {
     { parentFrameId: "MAIN", standalone: true, sessionId: "oopif" },
   );
   const result = buildSnapshot(
-    collected([main, child], new Map([[3, "CHILD"]])),
+    collected([main, child], new Map([["MAIN:3", "CHILD"]])),
     { scope: "full_page" },
   );
   const content = text(result);
@@ -108,6 +189,29 @@ test("only child-frame refs carry a frameId", () => {
   const byName = new Map(result.refs.map((ref) => [ref.name, ref]));
   assert.equal(byName.get("Top").frameId, undefined);
   assert.equal(byName.get("Inside").frameId, "CHILD");
+});
+
+test("nested iframe owners with duplicate backend ids keep their parent frame", () => {
+  const main = frame("MAIN", [
+    axNode(1, "RootWebArea", "", { childIds: [2] }),
+    axNode(2, "Iframe", "Outer", { backend: 3 }),
+  ]);
+  const child = frame("CHILD", [
+    axNode(1, "RootWebArea", "", { childIds: [2, 3] }),
+    axNode(2, "button", "Inside outer", { backend: 2 }),
+    axNode(3, "Iframe", "Inner", { backend: 3 }),
+  ], { parentFrameId: "MAIN" });
+  const grandchild = frame("GRANDCHILD", [
+    axNode(1, "RootWebArea", "", { childIds: [2] }),
+    axNode(2, "button", "Inside inner", { backend: 2 }),
+  ], { parentFrameId: "CHILD" });
+  const result = buildSnapshot(collected([main, child, grandchild], new Map([
+    ["MAIN:3", "CHILD"], ["CHILD:3", "GRANDCHILD"],
+  ])));
+  assert.deepEqual(result.refs.map(ref => [ref.name, ref.frameId]), [
+    ["Outer", undefined], ["Inside outer", "CHILD"],
+    ["Inner", "CHILD"], ["Inside inner", "GRANDCHILD"],
+  ]);
 });
 
 test("viewport filtering prunes offscreen subtrees but keeps visible text", () => {
@@ -141,6 +245,43 @@ test("subtree rendering starts at the requested backend node", () => {
   const result = buildSnapshot(collected([main]), { scope: "subtree", root: 3 });
   assert.match(text(result), /^button "Second" \[ref=1/);
   assert.ok(!text(result).includes("First"));
+});
+
+test("subtree roots are resolved within their requested frame", () => {
+  const main = frame("MAIN", [
+    axNode(1, "RootWebArea", "", { backend: 1, childIds: [2] }),
+    axNode(2, "button", "Top", { backend: 3 }),
+  ]);
+  const child = frame("CHILD", [
+    axNode(1, "RootWebArea", "", { backend: 1, childIds: [2] }),
+    axNode(2, "button", "Inside", { backend: 3 }),
+  ], { parentFrameId: "MAIN" });
+  const trees = collected([main, child]);
+  const result = buildSnapshot(trees, {
+    scope: "subtree", root: 3, frameId: "CHILD",
+  });
+  assert.match(result.content, /^button "Inside"/);
+  assert.equal(result.refs[0].frameId, "CHILD");
+  assert.throws(() => buildSnapshot(trees, {
+    scope: "subtree", root: 3, frameId: "MISSING",
+  }), error => error.error_code === "EGO_INVALID_ARGUMENT" && /frameId was not found/.test(error.message));
+});
+
+test("subtree roots prefer the main document and reject ambiguous child matches", () => {
+  const child = frame("CHILD", [axNode(1, "button", "Child", { backend: 3 })],
+    { parentFrameId: "MAIN" });
+  const sibling = frame("SIBLING", [axNode(1, "button", "Sibling", { backend: 3 })],
+    { parentFrameId: "MAIN" });
+  const main = frame("MAIN", [axNode(1, "button", "Main", { backend: 3 })]);
+  assert.match(buildSnapshot(collected([child, sibling, main]), {
+    scope: "subtree", root: 3,
+  }).content, /^button "Main"/);
+  assert.throws(() => buildSnapshot(collected([child, sibling]), {
+    scope: "subtree", root: 3,
+  }), error => error.error_code === "EGO_INVALID_ARGUMENT" && /matched multiple nodes/.test(error.message));
+  assert.throws(() => buildSnapshot(collected([main]), {
+    scope: "subtree", root: 99,
+  }), error => error.error_code === "EGO_INVALID_ARGUMENT" && /was not found in the page content/.test(error.message));
 });
 
 test("focusable named containers get refs, static text children dedupe", () => {

@@ -180,6 +180,7 @@ function resolveSdkPath(explicit) {
   if (explicit) candidates.push(explicit);
   if (process.env.EGO_BROWSER_SDK) candidates.push(process.env.EGO_BROWSER_SDK);
   candidates.push(
+    join(installRoot(), "runtime", "sdk", "index.js"),
     resolve(HERE, "../node_modules/ego-browser-v2/dist/out/index.js"),
     resolve(HERE, "../../ego-lite/package/ego-browser/dist/out/index.js"),
   );
@@ -188,9 +189,8 @@ function resolveSdkPath(explicit) {
     if (existsSync(path)) return path;
   }
   throw new Error(
-    "ego-browser SDK bundle not found. Build it with " +
-      "`cd ego-lite/package/ego-browser && npm ci && npm run build` and pass " +
-      "--sdk-path <abs path>, or set EGO_BROWSER_SDK.",
+    "ego-browser SDK bundle not found. Run `bash scripts/install.sh` from " +
+      "ego-linux, pass --sdk-path <abs path>, or set EGO_BROWSER_SDK.",
   );
 }
 

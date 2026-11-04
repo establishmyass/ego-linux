@@ -122,6 +122,7 @@ export function createProfile(name) {
   const clean = String(name || "").trim();
   if (!clean) throw new TypeError("profile name must be a non-empty string");
   const id = clean.toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+  if (id === "." || id === "..") throw new TypeError("invalid profile name");
   const existing = listProfiles();
   if (existing.some((profile) => profile.id === id)) return null;
   return createProfileSync(clean, id, false);

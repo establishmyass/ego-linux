@@ -1,97 +1,156 @@
 ---
 name: ego-browser-linux
-description: Browser automation on Linux through ego-browser (ego-lite) and a real local Chromium. Use when a task needs to open or drive websites, fill forms, click through logged-in sessions, extract page data, take screenshots, test or dogfood a web app, or verify what a page actually shows. Runs on this machine, inherits the user's imported logins, and leaves the browser running between invocations.
+description: Browser automation on Linux through ego-browser (ego-lite) and a real local Chromium. Use instead of calling chromium/chrome headless, Playwright or Puppeteer directly. Use when a task needs to open or drive websites, fill forms, click through logged-in sessions, extract page data, take screenshots, test or dogfood a web app, or verify what a page actually shows. Runs on this machine, inherits the user's imported logins, and leaves the browser running between invocations.
 metadata:
-  version: "0.10.0"
-  date: "2026-09-18"
+  version: "0.12.1"
+  date: "2026-11-01"
 ---
 
 # ego-browser on Linux
 
-`ego-browser` on PATH is the Linux bridge (`~/Developments/ego-linux`) plus the
-ego-lite harness. It drives a real Chromium; the browser outlives the script, so
-tabs, cookies and Spaces persist between invocations.
+`ego-browser` on PATH is the Linux bridge plus the ego-lite harness. It drives
+a real Chromium that keeps running: tabs, cookies,
+logins and Spaces persist between invocations. An invocation costs tens of
+milliseconds warm and sub-second cold (Chromium launch) — calling freely is
+cheap; waits are where rounds are lost.
 
-## Run a browser script
+## Codex sandbox
+
+With restricted network access, run browser commands through `exec_command`
+with `sandbox_permissions: "require_escalated"` and a justification that the
+command needs the host Chromium connection. Use the tool's approval flow for
+the requested browser task. Chromium listens on host loopback (`127.0.0.1`),
+which an isolated Codex network cannot reach; its profile and state also live
+outside the workspace. This applies to `nodejs`, `sync`, and `stop`; registry
+commands also need escalation when their data directory is read-only.
+
+`ego-browser doctor` only resolves paths; success does not test the browser
+connection. Verify with `ego-browser nodejs -e 'console.log("ego ready")'`
+using the same permission mode as subsequent rounds. A `failed to connect`
+or connection timeout inside the sandbox calls for an approved retry of that
+command outside the sandbox. Headless mode does not grant network access.
+If escalation is denied, report that restriction and stop the browser work.
+
+## The round
+
+One invocation is one round. Spaces, tabs and Page labels persist between
+rounds; Node variables do not. Each round: resume the same Space, act in
+batches, wait for the result that matters, print the snapshot last.
 
 ```bash
 ego-browser nodejs <<'EOF'
-const task = await taskSpace("read example");
-const page = task.page("p1");
+const task = await taskSpace("read example"); // reuse, don't recreate
+const page = task.page("p1");                 // p1 persists
 await page.goto("https://example.com");
-console.log(await page.snapshot());
-await task.finish({ keep: [] });
+
+console.log({ spaceId: task.spaceId, page: page.label });
+console.log(await page.snapshot());           // last line: next round's view
 EOF
 ```
 
-`ego-browser nodejs -e '<code>'` works when a heredoc is awkward. The script is
-Node.js, not page JavaScript: `window` and `document` belong inside
-`page.evaluate()`. Helpers (`taskSpace`, `js`, `wait`, …) are injected globals,
-not imports.
+- One Space per user goal. Print `task.spaceId` in round 1 and resume with
+  `taskSpace(7)` in later rounds. A stuck, blocked or timed-out page is
+  recovered inside that Space (re-snapshot, reload, navigate); a new Space is
+  not a retry.
+- Batch every action the last snapshot already justifies, then observe once.
+  Observe between actions only when an intermediate result changes the plan.
+- Navigate `p1` with `goto()` instead of opening a Page per URL; `newPage()`
+  only when several Pages must stay open together.
+- Finish with `await task.finish({ keep: [] })`. Keep a Page only when the user
+  explicitly wants to view or continue from it.
+- Heredoc for anything multi-line; `-e '<code>'` for one-liners. The script is
+  Node.js — Page globals (`window`, `document`) live only inside
+  `page.evaluate()`.
 
-## Read the API guide before a non-trivial task
+## Wait discipline — this is where time is spent
 
-The canonical ego-browser skill ships next to the SDK bundle the bridge drives.
-`ego-browser doctor` prints both paths (`sdkBundle`, `apiGuide`); the guide is
-`<sdkBundle dir>/ego-browser/SKILL.md` (in this workspace:
-`~/Developments/ego-lite/package/ego-browser/dist/out/ego-browser/SKILL.md`).
+Defaults are sized for slow pages; guessing against them costs the round.
 
-That file is the single source of truth for the TaskSpace/Page/mouse/keyboard
-API, `@ref` and `loc=` selector rules, waits, screenshots, and the deliberate
-"this is not Playwright" limits. Read it with the `read` tool before writing
-anything beyond the snippet above; use `references/api.md` in the same directory
-for signatures and uncommon options.
+| Call | Default | Note |
+| --- | --- | --- |
+| `click`, `fill`, `hover`, `dragAndDrop`, `selectOption`, `press` | 3 s | element usable wait |
+| `waitForSelector`, `waitForURL`, `waitForLoadState`, `waitForFunction`, `waitForEvent`, `waitForFileChooser` | 10 s | the common wrong-guess cost |
+| `goto`, `reload` | 15 s | |
+| `page.evaluate` | 14 s execution | chunk long in-page work |
+| `page.cdp`, CDP responses | 15 s | a busy main thread stalls them |
+| `task.waitForControl` | 10 min | polls every 20 s |
 
-## Spaces, logins and control
+- Pass an explicit `{ timeout: 1_000..3_000 }` to any wait that may legitimately
+  not happen; a wrong selector then fails in seconds instead of 10. Measured:
+  default `waitForSelector` miss = 10,002 ms, with `{ timeout: 1_000 }` = 1,001 ms.
+- On timeout, print the current snapshot and re-plan from it. A timeout is data:
+  read what the page did before choosing the next action.
+- Wait on observables — `waitForURL`, `waitForSelector`, `waitForFunction` —
+  rather than fixed sleeps. `waitForTimeout()` is only for state nothing else
+  can observe.
+- When absence is plausible, catch the wait error, record it, and still print
+  the snapshot: one round then yields both the failure and the next view.
+- Never call `task.waitForControl()` bare. Normal user hand-off is
+  `await task.handOff()` followed by ending the round; if the script must wait
+  in place, pass `{ interval: 1_000, timeout: 30_000 }`.
+- `page.evaluate()` that hits its safety timeout reports `executionStopped` and
+  `mayHaveLateEffects`; treat the page as possibly dirty and reload or close it
+  before any unsafe follow-up.
 
-- A Space is an isolated browser context; reuse its name and its tabs come back.
-  Refs are short-lived: re-snapshot after navigation or DOM changes.
-- Logins: `ego-browser import-chrome` copies the user's Chrome cookies/logins
-  once. A Space merges the profile jar when it is created and again on every new
-  tab, so a login the user makes later still arrives; `ego-browser sync` pushes
-  the current jar into every Space. A login you make inside a Space stays there
-  and never flows back into the user's profile.
-- A browser restart does not erase a Space: `stop` records the tab URLs, and the
-  next run reopens them and merges cookies again. Each tab's localStorage (by
-  origin) and sessionStorage (per tab) are captured and re-seeded before the
-  page boots; IndexedDB is not covered.
-- SPA logins that live in localStorage need the opt-in seeding:
-  `ego-browser nodejs --sync-storage …` (or `EGO_LINUX_SYNC_STORAGE=1`) copies
-  the profile's localStorage for an origin into a new tab before the page boots.
-  Off by default because reading it loads that origin in the profile context.
-- Permission prompts can be pre-answered for the whole run: `ego-browser nodejs
-  --permissions deny …` (or `grant:geolocation,camera`, or `EGO_LINUX_PERMISSIONS`).
-  The bridge cannot *detect* a prompt or a manual takeover — that is what
-  `handoff`/`takeover` and the permission policy are for.
-- Raw CDP (`page.cdp()`, `task.cdp()`) stays inside the current Space: other
-  Spaces and the user's own context are invisible and cannot be driven.
-- The user can pause you: `ego-browser handoff <name|id>` gives a Space back,
-  and mutating helpers then fail with `EGO_TASK_SPACE_USER_IN_CONTROL` until
-  `ego-browser takeover <name|id>`. That failure is a hard stop — report it and
-  wait. `ego-browser spaces` shows ids, ownership and recorded tabs.
+## Read the API guide before round two
 
-## Operating notes
+`ego-browser doctor` prints `sdkBundle` and `apiGuide`. Read the guide at
+`apiGuide`, with `references/api.md` beside it, before anything past
+goto/click/fill; use `help("Page.goto")` inside a script for signatures without
+leaving the round. ego-browser is not Playwright: only the documented
+TaskSpace/Page/mouse/keyboard APIs exist — `page.evaluate()` and `page.cdp()`
+are the escape hatches, not guessed methods.
 
-- One script per round: act, wait for the observable result, print the final
-  snapshot so the next round starts from it.
-- Snapshots already include form state (`value=`, `checked=`) on fields, so read
-  the snapshot before spending a `page.evaluate()` on what a form contains.
-- Screenshots: `await page.screenshot({ path: "/tmp/shot.png" })`, then read the
-  image if the task is visual.
-- The browser is shared: parallel invocations are fine when each uses its own
-  Space; do not drive one Page from two processes at once.
-- Headed or headless is decided by the launch, not by each call: a running
-  profile keeps its mode, and switching requires `ego-browser stop [profile]`
-  first. `EGO_LINUX_HEADLESS=1` runs without a display; a visible window is the
-  default. `--profile <id>` picks a profile per invocation.
-- Admin commands: `spaces`, `handoff`, `takeover`, `sync`, `stop`, `profiles`,
-  `import-chrome [profileId]`, `create-profile <name>`, `doctor`.
+## Observation
 
-## When the browser misbehaves
+- A snapshot is the default surface, and it already prints form state
+  (`value=`, `checked=`), so a filled form needs no extra `page.evaluate()`.
+  Request a screenshot only for visual targets, then read the PNG.
+- Scope: default viewport; `{ scope: "full_page" }` for the whole document;
+  `{ scope: "subtree", root: "@12" }` to focus a known ref, including an iframe.
+  A missing or ambiguous subtree root returns `EGO_INVALID_ARGUMENT`: take a
+  fresh snapshot of that Page and choose a ref from it before retrying.
+- Refs (`@21`) are short-lived handles: take a fresh snapshot after the page
+  changes, before the next action.
+- Canvas/map/editor UIs with no useful DOM semantics: screenshot plus
+  `mouse`/`keyboard`, and verify the result from a screenshot.
 
-Run `ego-browser doctor` first. If Chromium is missing, set
-`EGO_LINUX_CHROMIUM` to the binary; if the SDK bundle is missing, build it with
-`cd ~/Developments/ego-lite/package/ego-browser && npm ci && npm run build`, or
-point `--sdk-path` / `EGO_BROWSER_SDK` at another bundle. A "no display
-detected" error means the machine has no graphical session: add
-`EGO_LINUX_HEADLESS=1`.
+## Spaces, logins, control
+
+- A Space is an isolated cookies/storage/window context. It merges the profile's
+  cookie jar at creation and on every new tab, so logins flow in; a login made
+  inside the Space never flows back into the user's profile. `ego-browser sync`
+  pushes the profile's cookies into every Space; `import-chrome` copies the
+  user's Chrome cookies/logins/bookmarks/localStorage once.
+- A successful snapshot checkpoints the Space's cookies, including agent-created
+  logins, and the active tab's localStorage/sessionStorage. `stop` checkpoints
+  every tab. These checkpoints restore after a browser restart; changes made
+  after the last checkpoint can be lost on a crash. IndexedDB is not captured.
+  SPA logins in localStorage need `--sync-storage` (or
+  `EGO_LINUX_SYNC_STORAGE=1`) to reach a new tab.
+- `--permissions deny` / `grant:geolocation,camera` pre-answers prompts so a
+  round cannot stall on one.
+- `handoff <name|id>` gives a Space to the user; mutating calls then answer
+  `EGO_TASK_SPACE_USER_IN_CONTROL` — a hard stop. End the round, report it and
+  wait for the user to explicitly ask to continue before using `takeover`.
+  `spaces` lists ids, ownership and recorded tabs.
+- Headed/headless is fixed at launch: a running profile keeps its mode, so
+  `EGO_LINUX_HEADLESS=1` takes effect on a fresh launch (or after `stop`).
+  `--profile <id>` applies per invocation; leave profiles alone unless the user
+  asks for one.
+- One Page is driven by one process at a time; parallel runs are fine when each
+  uses its own Space.
+
+## Admin commands
+
+`doctor` (resolved browser, data dir, SDK and guide paths) — `spaces` —
+`stop [profile]` (records tabs, closes browser) — `handoff` / `takeover` —
+`sync` — `import-chrome [profile]` — `profiles` — `create-profile <name>`.
+
+## When it misbehaves
+
+Run `ego-browser doctor` first. Chromium missing → set `EGO_LINUX_CHROMIUM`;
+SDK bundle missing → run `bash scripts/install.sh` from an ego-linux checkout
+or point `--sdk-path` / `EGO_BROWSER_SDK` at another bundle; "no display
+detected" → `EGO_LINUX_HEADLESS=1`. On Linux use
+`keyboard.insertText()` — `keyboard.paste()` is macOS-only.

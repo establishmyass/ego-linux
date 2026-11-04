@@ -8,12 +8,12 @@
  * the same live contexts — and a user-run `ego-browser handoff` can change
  * ownership while an agent is still holding them.
  *
- * Writes merge with the on-disk registry (foreign Spaces are adopted, ours win)
- * so two agents creating Spaces at the same time do not drop each other's.
+ * A shared allocator and registry lock keep ids unique across profiles and
+ * concurrent writers. Saves merge only changed fields into the latest record.
  */
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
 
 import { readProfileCookies } from "./chromium.js";
 
@@ -32,6 +32,8 @@ export class SpaceStore {
   #mtimeMs = 0;
   #checkedAt = 0;
   #dirty = false;
+  #added = new Set();
+  #patches = new Map();
   // Ids this process deleted; the merge must never adopt them back from disk.
   #removed = new Set();
 
@@ -62,16 +64,14 @@ export class SpaceStore {
     return space ? { ...space } : null;
   }
 
-  /**
-   * Reserve an id, then add the Space. The on-disk allocator is folded in first
-   * so two processes that both loaded an older registry do not pick the same
-   * id; the remaining read-to-write window is one add() wide.
-   */
+  /** Reserve a globally unique id before the Space is saved. */
   add(space) {
-    this.#state.nextId = Math.max(this.#state.nextId, loadState(this.#path).nextId);
-    const id = this.#state.nextId++;
+    const id = reserveId(this.#profile);
+    this.#state.nextId = Math.max(this.#state.nextId, id + 1);
     const record = { id, ...space };
     this.#state.spaces.push(record);
+    this.#added.add(id);
+    this.#dirty = true;
     return { ...record };
   }
 
@@ -79,6 +79,7 @@ export class SpaceStore {
     const space = this.#state.spaces.find((entry) => entry.id === Number(id));
     if (!space) return null;
     Object.assign(space, patch);
+    this.#mark(id, patch);
     this.#dirty = true;
     return { ...space };
   }
@@ -91,6 +92,8 @@ export class SpaceStore {
     );
     if (this.#state.spaces.length !== before) {
       this.#removed.add(numeric);
+      this.#added.delete(numeric);
+      this.#patches.delete(numeric);
       this.#dirty = true;
     }
     return this.#state.spaces.length !== before;
@@ -108,10 +111,8 @@ export class SpaceStore {
     this.#checkedAt = now;
     const mtimeMs = mtimeOf(this.#path);
     if (ttl > 0 && mtimeMs === this.#mtimeMs) return false;
-    this.#state = loadState(this.#path);
-    this.#dropRemoved();
+    this.#state = this.#merge(loadState(this.#path));
     this.#mtimeMs = mtimeMs;
-    this.#dirty = false;
     return true;
   }
 
@@ -135,12 +136,13 @@ export class SpaceStore {
     const previous = JSON.stringify(space.tabs || []);
     if (previous === JSON.stringify(tabs)) return;
     space.tabs = tabs;
+    this.#mark(id, { tabs });
     this.#dirty = true;
   }
 
   /** sessionStorage is per tab, so it lives on the tab record, not per origin. */
   recordSession(id, targetId, entries) {
-    if (!Array.isArray(entries) || entries.length === 0) return false;
+    if (!Array.isArray(entries)) return false;
     const space = this.#state.spaces.find((entry) => entry.id === Number(id));
     const tab = space?.tabs?.find((entry) => entry.targetId === targetId);
     if (!tab) return false;
@@ -152,9 +154,10 @@ export class SpaceStore {
       if (key.length > 512 || value.length > MAX_STORAGE_VALUE) continue;
       clean[key] = value;
     }
-    if (Object.keys(clean).length === 0) return false;
     if (JSON.stringify(tab.session || {}) === JSON.stringify(clean)) return false;
-    tab.session = clean;
+    if (Object.keys(clean).length) tab.session = clean;
+    else delete tab.session;
+    this.#mark(id, { tabs: space.tabs });
     this.#dirty = true;
     return true;
   }
@@ -166,28 +169,27 @@ export class SpaceStore {
   /** Snapshot one origin's localStorage into the Space record. */
   recordStorage(id, origin, entries) {
     if (typeof origin !== "string" || !/^https?:\/\//.test(origin)) return false;
-    if (!Array.isArray(entries) || entries.length === 0) return false;
+    if (!Array.isArray(entries)) return false;
     const space = this.#state.spaces.find((entry) => entry.id === Number(id));
     if (!space) return false;
     const storage = space.storage || (space.storage = {});
-    const originEntries = storage[origin] || (storage[origin] = {});
-    let changed = false;
+    const originEntries = {};
     for (const entry of entries) {
       if (!Array.isArray(entry) || entry.length < 2) continue;
       const [key, value] = entry;
       if (typeof key !== "string" || typeof value !== "string") continue;
       if (key.length > 512 || value.length > MAX_STORAGE_VALUE) continue;
-      if (originEntries[key] === value) continue;
       originEntries[key] = value;
-      changed = true;
     }
     const keys = Object.keys(originEntries);
     if (keys.length > MAX_STORAGE_ENTRIES) {
       for (const key of keys.slice(0, keys.length - MAX_STORAGE_ENTRIES)) {
         delete originEntries[key];
       }
-      changed = true;
     }
+    if (JSON.stringify(storage[origin] || {}) === JSON.stringify(originEntries)) return false;
+    if (Object.keys(originEntries).length) storage[origin] = originEntries;
+    else delete storage[origin];
     const origins = Object.keys(storage);
     if (origins.length > MAX_STORAGE_ORIGINS) {
       origins.sort(
@@ -197,10 +199,10 @@ export class SpaceStore {
       for (const extra of origins.slice(0, origins.length - MAX_STORAGE_ORIGINS)) {
         delete storage[extra];
       }
-      changed = true;
     }
-    if (changed) this.#dirty = true;
-    return changed;
+    this.#mark(id, { storage });
+    this.#dirty = true;
+    return true;
   }
 
   storageFor(id, origin) {
@@ -210,60 +212,120 @@ export class SpaceStore {
   }
 
   async save() {
-    const temp = `${this.#path}.${process.pid}.tmp`;
-    await writeFile(temp, `${JSON.stringify(this.#merge(), null, 2)}\n`);
-    await rename(temp, this.#path);
-    this.#afterWrite();
+    withRegistryLock(this.#profile, () => this.#write());
     return this;
   }
 
   /** Flush from a `process.on("exit")` or dispose path, where async is unsafe. */
   saveSync() {
     if (!this.#dirty) return this;
-    const temp = `${this.#path}.${process.pid}.exit.tmp`;
     try {
-      writeFileSync(temp, `${JSON.stringify(this.#merge(), null, 2)}\n`);
-      renameSync(temp, this.#path);
-      this.#afterWrite();
+      withRegistryLock(this.#profile, () => this.#write());
     } catch {
       // A failed flush must never mask the real exit path.
     }
     return this;
   }
 
-  /**
-   * Fold the current file into ours before writing: another process may have
-   * created Spaces since this store loaded, and its entries must survive our
-   * write. Ours win for ids we know; nextId never goes backwards.
-   */
-  #merge() {
-    const disk = loadState(this.#path);
+  #mark(id, patch) {
+    const numeric = Number(id);
+    this.#patches.set(numeric, { ...this.#patches.get(numeric), ...patch });
+  }
+
+  #write() {
+    const temp = `${this.#path}.${process.pid}.${randomUUID()}.tmp`;
+    const merged = this.#merge(loadState(this.#path));
+    writeFileSync(temp, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    renameSync(temp, this.#path);
+    this.#state = merged;
+    this.#afterWrite();
+  }
+
+  /** Apply only changed fields so a tab update cannot undo a handoff. */
+  #merge(disk) {
     const byId = new Map(
       disk.spaces
         .filter((space) => !this.#removed.has(space.id))
         .map((space) => [space.id, space]),
     );
-    for (const space of this.#state.spaces) byId.set(space.id, space);
-    this.#state.spaces = [...byId.values()].sort((left, right) => left.id - right.id);
-    this.#state.nextId = Math.max(this.#state.nextId, disk.nextId);
-    return this.#state;
-  }
-
-  #dropRemoved() {
-    if (this.#removed.size === 0) return;
-    this.#state.spaces = this.#state.spaces.filter(
-      (space) => !this.#removed.has(space.id),
-    );
+    for (const space of this.#state.spaces) {
+      if (this.#added.has(space.id) && !this.#removed.has(space.id)) byId.set(space.id, space);
+    }
+    for (const [id, patch] of this.#patches) {
+      if (byId.has(id) && !this.#removed.has(id)) byId.set(id, { ...byId.get(id), ...patch });
+    }
+    return {
+      nextId: Math.max(this.#state.nextId, disk.nextId),
+      spaces: [...byId.values()].sort((left, right) => left.id - right.id),
+    };
   }
 
   #afterWrite() {
     this.#dirty = false;
+    this.#added.clear();
+    this.#patches.clear();
     this.#rememberMtime();
   }
 
   #rememberMtime() {
     this.#mtimeMs = mtimeOf(this.#path);
     this.#checkedAt = Date.now();
+  }
+}
+
+// ponytail: one lock covers all profiles; split it if registry writes become a bottleneck.
+function withRegistryLock(profile, work) {
+  const lock = join(dirname(profile.dir), ".spaces.lock");
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (Date.now() - mtimeOf(lock) > 30_000) {
+        rmSync(lock, { recursive: true, force: true });
+        continue;
+      }
+      if (Date.now() > deadline) throw new Error("Space registry is locked");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  try {
+    return work();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
+function reserveId(profile) {
+  return withRegistryLock(profile, () => {
+    const root = dirname(profile.dir);
+    const counter = join(root, ".next-space-id");
+    const seen = new Map();
+    let next = Number(readNumber(counter)) || 1;
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const state = loadState(join(root, entry.name, "spaces.json"));
+      next = Math.max(next, state.nextId);
+      for (const space of state.spaces) {
+        const owner = seen.get(space.id);
+        if (owner) throw new Error(`Space id ${space.id} belongs to both ${owner} and ${entry.name}`);
+        seen.set(space.id, entry.name);
+        next = Math.max(next, space.id + 1);
+      }
+    }
+    writeFileSync(counter, `${next + 1}\n`);
+    return next;
+  });
+}
+
+function readNumber(path) {
+  try {
+    const value = Number(readFileSync(path, "utf8").trim());
+    return Number.isSafeInteger(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
   }
 }
 
@@ -414,7 +476,7 @@ async function writeCookies(internalCdp, contextId, cookies) {
       url: "about:blank",
       browserContextId: contextId,
     }));
-    ({ sessionId } = await internalCdp.attach(targetId));
+    sessionId = await internalCdp.attach(targetId);
     await internalCdp.send("Network.setCookies", { cookies }, sessionId);
     return cookies.length;
   } catch {
@@ -432,8 +494,8 @@ async function writeCookies(internalCdp, contextId, cookies) {
 /**
  * Reopen the tabs a Space had before the browser exited. Page storage inside
  * those tabs is gone — browser contexts are not durable — but the URLs,
- * ordering and active tab come back, and cookies are re-merged from the
- * profile first.
+ * ordering and active tab come back after checkpointed cookies are restored
+ * and current profile cookies are merged in.
  */
 async function restoreTabs(internalCdp, contextId, space) {
   const recorded = (space.tabs || []).slice(0, MAX_RESTORED_TABS);
@@ -717,12 +779,21 @@ export async function primeTabStorage(
 /**
  * Make sure a Space points at a live browser context. Chromium browser contexts
  * do not survive a browser restart, so a stale Space is rebuilt: profile
- * cookies are merged and its recorded tabs reopen.
+ * checkpointed cookies are restored, profile cookies are merged, and recorded
+ * tabs reopen.
  */
 export async function ensureSpaceContext(internalCdp, store, space) {
   const live = await listBrowserContexts(internalCdp);
   if (live.has(space.contextId)) return space;
   const contextId = await createContext(internalCdp);
+  // ponytail: Cookies persist at snapshot/flush checkpoints; use persistent partitions for crash-time continuity.
+  if (Array.isArray(space.cookies) && space.cookies.length > 0) {
+    const restored = await writeCookies(internalCdp, contextId, space.cookies);
+    if (restored !== space.cookies.length) {
+      await internalCdp.send("Target.disposeBrowserContext", { browserContextId: contextId });
+      throw new Error("could not restore Space cookies");
+    }
+  }
   await syncCookies(internalCdp, contextId);
   const { activeTargetId, tabs } = await restoreTabs(
     internalCdp,

@@ -25,6 +25,8 @@ test("profiles are created, listed and resolved by id or name", async () => {
   assert.equal(resolveProfile("work").name, "Work");
   assert.equal(resolveProfile("Work").id, "work");
   assert.equal(resolveProfile().id, profiles[0].id);
+  assert.throws(() => createProfile("."), /invalid profile name/);
+  assert.throws(() => createProfile(".."), /invalid profile name/);
   assert.throws(
     () => resolveProfile("missing"),
     (error) => error.error_code === "EGO_PROFILE_NOT_FOUND",

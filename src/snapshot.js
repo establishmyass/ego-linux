@@ -65,7 +65,7 @@ function isActionableRole(role) {
 
 /**
  * Render a snapshot from an already-collected accessibility tree.
- * `spec` is `{ scope, root }`; the caller decides which frames to render.
+ * `spec` is `{ scope, root, frameId }`; the caller decides which frames to render.
  */
 export function buildSnapshot(collected, spec = {}, options = {}) {
   const ctx = {
@@ -86,9 +86,9 @@ export function buildSnapshot(collected, spec = {}, options = {}) {
   };
 
   if (spec.scope === "subtree" && spec.root !== undefined) {
-    const found = findAxNodeByBackendId(collected, spec.root);
+    const found = findAxNodeByBackendId(collected, spec.root, spec.frameId);
     if (!found) {
-      return { content: "", refs: [] };
+      throw subtreeArgumentError("Snapshot subtree root was not found in the page content.");
     }
     renderNode(ctx, found.node, found.frame.frameId, 0, false);
   } else {
@@ -124,7 +124,7 @@ function renderNode(ctx, node, frameId, depth, interactiveAncestor) {
   const frame = ctx.frames.get(frameId);
   if (!frame) return;
 
-  const childFrameId = frameForOwner(ctx, node);
+  const childFrameId = frameForOwner(ctx, node, frameId);
   if (childFrameId && childFrameId !== frameId) {
     // An offscreen iframe takes its whole subtree out of a viewport snapshot.
     if (!isVisible(ctx, frameId, node)) return;
@@ -226,15 +226,15 @@ function hasActionableDescendant(ctx, frame, node, seen = new Set()) {
     if (seen.has(child.nodeId)) continue;
     seen.add(child.nodeId);
     if (isActionableRole(normalizeRole(roleString(child)))) return true;
-    if (frameForOwner(ctx, child)) return true;
+    if (frameForOwner(ctx, child, frame.frameId)) return true;
     if (hasActionableDescendant(ctx, frame, child, seen)) return true;
   }
   return false;
 }
 
-function frameForOwner(ctx, node) {
+function frameForOwner(ctx, node, frameId) {
   if (node.backendDOMNodeId === undefined) return null;
-  return ctx.ownerToFrame.get(node.backendDOMNodeId) || null;
+  return ctx.ownerToFrame.get(`${frameId}:${node.backendDOMNodeId}`) || null;
 }
 
 function isVisible(ctx, frameId, node) {
@@ -406,135 +406,167 @@ export async function collectAccessibility(internalCdp, targetId) {
   const iframeTargets = targetInfos.filter(
     (info) =>
       info.type === "iframe" &&
-      (contextId === undefined || info.browserContextId === contextId),
+      info.browserContextId === contextId,
   );
-  const standaloneFrames = new Set(iframeTargets.map((info) => info.targetId));
+  const standaloneFrames = new Set(targetInfos
+    .filter(info => info.type === "iframe")
+    .map(info => info.targetId));
   const attached = [];
   const mainSessionId = await internalCdp.attach(targetId);
   attached.push(mainSessionId);
 
-  const loadTree = async (sessionId, frameId) => {
-    try {
-      const { nodes = [] } = await internalCdp.send(
-        "Accessibility.getFullAXTree",
-        frameId ? { frameId } : {},
-        sessionId,
-      );
-      if (nodes.length === 0) return null;
-      return {
-        nodes,
-        byId: new Map(nodes.map((node) => [node.nodeId, node])),
-        root: nodes[0],
-      };
-    } catch {
-      return null;
-    }
-  };
-
-  const tree = (await internalCdp.send("Page.getFrameTree", {}, mainSessionId))
-    .frameTree;
-  const rootFrameId = tree.frame.id;
-
-  const frames = new Map();
-  const walk = async (sessionId, node, parentFrameId) => {
-    const frameId = node.frame.id;
-    const standalone = frameId !== rootFrameId && standaloneFrames.has(frameId);
-    const frame = { frameId, parentFrameId, sessionId, standalone, ax: null };
-    frames.set(frameId, frame);
-    for (const child of node.childFrames || []) {
-      const childId = child.frame.id;
-      if (standaloneFrames.has(childId)) {
-        const childSessionId = await internalCdp.attach(childId);
-        attached.push(childSessionId);
-        const childTree = (
-          await internalCdp.send("Page.getFrameTree", {}, childSessionId)
-        ).frameTree;
-        await walk(childSessionId, childTree, frameId);
-      } else {
-        await walk(sessionId, child, frameId);
-      }
-    }
-  };
-  await walk(mainSessionId, tree, undefined);
-
-  // A cross-process frame is not always listed in its parent's frame tree, so
-  // pick up iframe targets the tree walk missed and graft them in place. Only
-  // frames whose parent chain reaches this page are admitted, which keeps
-  // iframes from other tabs in the same Space out of the snapshot.
-  let pending = targetInfos.filter(
-    (info) => info.type === "iframe" && !frames.has(info.targetId),
-  );
-  for (let pass = 0; pass < 4 && pending.length > 0; pass += 1) {
-    const next = [];
-    let attachedAny = false;
-    for (const info of pending) {
-      const parentFrameId = info.parentFrameId || info.parentId;
-      if (
-        parentFrameId !== undefined &&
-        parentFrameId !== rootFrameId &&
-        !frames.has(parentFrameId)
-      ) {
-        next.push(info);
-        continue;
-      }
+  try {
+    const loadTree = async (sessionId, frameId) => {
       try {
-        const childSessionId = await internalCdp.attach(info.targetId);
-        attached.push(childSessionId);
-        const childTree = (
-          await internalCdp.send("Page.getFrameTree", {}, childSessionId)
-        ).frameTree;
-        await walk(childSessionId, childTree, parentFrameId);
-        attachedAny = true;
+        const { nodes = [] } = await internalCdp.send(
+          "Accessibility.getFullAXTree",
+          frameId ? { frameId } : {},
+          sessionId,
+        );
+        if (nodes.length === 0) return null;
+        return {
+          nodes,
+          byId: new Map(nodes.map((node) => [node.nodeId, node])),
+          root: nodes[0],
+        };
       } catch {
-        // The frame vanished between enumeration and attach.
+        return null;
       }
-    }
-    if (!attachedAny) break;
-    pending = next;
-  }
+    };
 
-  // One round trip per frame, in parallel: an iframe-heavy page would otherwise
-  // pay the CDP latency serially.
-  await Promise.all(
-    [...frames.values()].map(async (frame) => {
-      frame.ax = await loadTree(
-        frame.sessionId,
-        frame.standalone ? null : frame.frameId,
-      );
-    }),
-  );
+    const tree = (await internalCdp.send("Page.getFrameTree", {}, mainSessionId))
+      .frameTree;
+    const rootFrameId = tree.frame.id;
 
-  const ownerToFrame = new Map();
-  await Promise.all(
-    [...frames.values()]
-      .filter((frame) => frame.parentFrameId)
-      .map(async (frame) => {
-        const parent = frames.get(frame.parentFrameId);
-        const sessionId = parent?.sessionId ?? mainSessionId;
-        try {
-          const { backendNodeId } = await internalCdp.send(
-            "DOM.getFrameOwner",
-            { frameId: frame.frameId },
-            sessionId,
-          );
-          if (backendNodeId) ownerToFrame.set(backendNodeId, frame.frameId);
-        } catch {
-          // A frame without a resolvable owner (or a raced navigation) is skipped.
+    const frames = new Map();
+    const walk = async (sessionId, node, parentFrameId) => {
+      const frameId = node.frame.id;
+      const standalone = frameId !== rootFrameId && standaloneFrames.has(frameId);
+      const frame = { frameId, parentFrameId, sessionId, standalone, ax: null };
+      frames.set(frameId, frame);
+      for (const child of node.childFrames || []) {
+        const childId = child.frame.id;
+        if (standaloneFrames.has(childId)) {
+          const childSessionId = await internalCdp.attach(childId);
+          attached.push(childSessionId);
+          const childTree = (
+            await internalCdp.send("Page.getFrameTree", {}, childSessionId)
+          ).frameTree;
+          await walk(childSessionId, childTree, frameId);
+        } else {
+          await walk(sessionId, child, frameId);
         }
-      }),
-  );
+      }
+    };
+    await walk(mainSessionId, tree, undefined);
 
-  return { mainSessionId, rootFrameId, frames, ownerToFrame, attached };
+    // A cross-process frame is not always listed in its parent's frame tree, so
+    // pick up iframe targets the tree walk missed and graft them in place. Only
+    // frames whose parent chain reaches this page are admitted, which keeps
+    // iframes from other tabs in the same Space out of the snapshot.
+    let pending = iframeTargets.filter(info => !frames.has(info.targetId));
+    while (pending.length > 0) {
+      const next = [];
+      let attachedAny = false;
+      for (const info of pending) {
+        if (frames.has(info.targetId)) continue;
+        let parentFrameId = info.parentFrameId;
+        if (
+          parentFrameId !== undefined &&
+          parentFrameId !== rootFrameId &&
+          !frames.has(parentFrameId)
+        ) {
+          next.push(info);
+          continue;
+        }
+        try {
+          const childSessionId = await internalCdp.attach(info.targetId);
+          attached.push(childSessionId);
+          const childTree = (
+            await internalCdp.send("Page.getFrameTree", {}, childSessionId)
+          ).frameTree;
+          parentFrameId = childTree.frame.parentId ?? parentFrameId;
+          if (!parentFrameId || !frames.has(parentFrameId)) {
+            await internalCdp.detach(childSessionId);
+            attached.pop();
+            if (parentFrameId) next.push({ ...info, parentFrameId });
+            continue;
+          }
+          await walk(childSessionId, childTree, parentFrameId);
+          attachedAny = true;
+        } catch {
+          // The frame vanished between enumeration and attach.
+        }
+      }
+      if (!attachedAny) break;
+      pending = next;
+    }
+
+    // One round trip per frame, in parallel: an iframe-heavy page would otherwise
+    // pay the CDP latency serially.
+    await Promise.all(
+      [...frames.values()].map(async (frame) => {
+        frame.ax = await loadTree(
+          frame.sessionId,
+          frame.standalone ? null : frame.frameId,
+        );
+      }),
+    );
+
+    const ownerToFrame = new Map();
+    await Promise.all(
+      [...frames.values()]
+        .filter((frame) => frame.parentFrameId)
+        .map(async (frame) => {
+          const parent = frames.get(frame.parentFrameId);
+          const sessionId = parent?.sessionId ?? mainSessionId;
+          try {
+            const { backendNodeId } = await internalCdp.send(
+              "DOM.getFrameOwner",
+              { frameId: frame.frameId },
+              sessionId,
+            );
+            if (backendNodeId) {
+              ownerToFrame.set(`${frame.parentFrameId}:${backendNodeId}`, frame.frameId);
+            }
+          } catch {
+            // A frame without a resolvable owner (or a raced navigation) is skipped.
+          }
+        }),
+    );
+
+    return { mainSessionId, rootFrameId, frames, ownerToFrame, attached };
+  } catch (error) {
+    await Promise.allSettled(attached.map(sessionId => internalCdp.detach(sessionId)));
+    throw error;
+  }
 }
 
-export function findAxNodeByBackendId(collected, backendNodeId) {
+export function findAxNodeByBackendId(collected, backendNodeId, frameId) {
+  if (frameId !== undefined && !collected.frames.has(frameId)) {
+    throw subtreeArgumentError("Snapshot subtree root frameId was not found in the page. Pass the frameId reported by a ref from this page, or omit it.");
+  }
+  let found = null;
+  let ambiguous = false;
   for (const frame of collected.frames.values()) {
+    if (frameId !== undefined && frame.frameId !== frameId) continue;
     if (!frame.ax) continue;
     for (const node of frame.ax.nodes) {
-      if (node.backendDOMNodeId === backendNodeId) return { frame, node };
+      if (node.backendDOMNodeId !== backendNodeId) continue;
+      const match = { frame, node };
+      if (frameId !== undefined || !frame.parentFrameId) return match;
+      if (found) ambiguous = true;
+      else found = match;
     }
   }
-  return null;
+  if (ambiguous) {
+    throw subtreeArgumentError("Snapshot subtree root matched multiple nodes with the same backendNodeId. The id is not unique across frames; pass the frameId reported by the ref to select one.");
+  }
+  return found;
+}
+
+function subtreeArgumentError(message) {
+  return Object.assign(new Error(message), { error_code: "EGO_INVALID_ARGUMENT" });
 }
 
 /** Frames whose viewport can be measured with this session's DOMSnapshot. */

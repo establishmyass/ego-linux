@@ -33,7 +33,7 @@ import {
   filterableFrames,
   isFastProbe,
 } from "./snapshot.js";
-import { adoptSpaceLedger } from "./ledger.js";
+import { adoptSpaceLedger, HARNESS_INSTANCE_PREFIX, ledgerInstanceKey } from "./ledger.js";
 import {
   applyPermissionPolicy,
   closeSpace,
@@ -164,6 +164,7 @@ class ProfileRuntime {
 
 export class EgoLinuxBridge {
   #runtimes = new Map();
+  #runtimePending = new Map();
   #defaultProfileId;
   #selectedId = null;
   #activeTargets = new Map();
@@ -200,6 +201,16 @@ export class EgoLinuxBridge {
 
   async install(target = globalThis) {
     if (!this.#lazy) {
+      const owners = new Map();
+      for (const profile of listProfiles()) {
+        for (const space of new SpaceStore(profile).list()) {
+          const owner = owners.get(space.id);
+          if (owner) {
+            throw new Error(`Space id ${space.id} belongs to both ${owner} and ${profile.id}`);
+          }
+          owners.set(space.id, profile.id);
+        }
+      }
       const runtime = await this.#runtime(this.#defaultProfileId);
       for (const space of runtime.store.list()) {
         if (space.activeTargetId) {
@@ -331,7 +342,7 @@ export class EgoLinuxBridge {
     return results;
   }
 
-  /** Record live tabs and localStorage so a restart can reopen each Space. */
+  /** Record live tabs, cookies and page storage for reopening each Space. */
   async flushTabs(profileId) {
     const profiles = profileId ? [resolveProfile(profileId)] : listProfiles();
     const results = [];
@@ -345,7 +356,7 @@ export class EgoLinuxBridge {
         );
         if (targets.length === 0) continue;
         runtime.store.recordTabs(space.id, targets);
-        await this.#captureStorage(runtime, space, targets, { force: true });
+        await this.#captureState(runtime, space, targets, { force: true });
       }
       runtime.store.saveSync();
       results.push({ profileId: profile.id });
@@ -376,12 +387,19 @@ export class EgoLinuxBridge {
   }
 
   /**
-   * Snapshot each tab's localStorage/sessionStorage into the Space registry.
+   * Snapshot the Space's cookies and each tab's storage into its registry.
    * Reads are capped inside the page (entry count and value size) so a site
    * that stores megabytes cannot make every snapshot slow, and repeat captures
    * for the same tab are throttled; `flushTabs` forces them.
    */
-  async #captureStorage(runtime, space, targets, { force = false } = {}) {
+  async #captureState(runtime, space, targets, { force = false } = {}) {
+    const { cookies } = await runtime.internalCdp.send("Storage.getCookies", {
+      browserContextId: space.contextId,
+    });
+    if (!Array.isArray(cookies)) throw new Error("could not capture Space cookies");
+    if (JSON.stringify(space.cookies) !== JSON.stringify(cookies)) {
+      runtime.store.update(space.id, { cookies });
+    }
     for (const target of targets) {
       const origin = storageOrigin(target.url);
       if (!origin) continue;
@@ -416,6 +434,18 @@ export class EgoLinuxBridge {
     const profile = resolveProfile(profileId);
     const existing = this.#runtimes.get(profile.id);
     if (existing && !existing.public.closed) return existing;
+    const pending = this.#runtimePending.get(profile.id);
+    if (pending) return pending;
+    const opening = this.#openRuntime(profile, options);
+    this.#runtimePending.set(profile.id, opening);
+    try {
+      return await opening;
+    } finally {
+      this.#runtimePending.delete(profile.id);
+    }
+  }
+
+  async #openRuntime(profile, options) {
     const connections = await ensureBrowser(profile.id, {
       headless: this.#headless,
       launch: options.launch !== false,
@@ -596,22 +626,27 @@ export class EgoLinuxBridge {
         error: egoError("Task space not selected", EGO_CODES.TASK_SPACE_NOT_SELECTED),
       };
     }
-    for (const runtime of this.#runtimes.values()) {
-      runtime.store.reloadIfStale();
-      const space = runtime.store.byId(this.#selectedId);
-      if (space) return { runtime, space };
-    }
     const selectedId = this.#selectedId;
+    const matches = [];
     for (const profile of listProfiles()) {
-      const store = new SpaceStore(profile);
-      store.reloadIfStale(0);
-      const space = store.byId(selectedId);
-      if (!space) continue;
-      const runtime = await this.#runtime(profile.id);
+      const runtime = this.#runtimes.get(profile.id);
+      const store = runtime?.store || new SpaceStore(profile);
+      store.reloadIfStale();
+      if (store.byId(selectedId)) matches.push(profile);
+    }
+    if (matches.length > 1) {
+      return {
+        error: egoError(
+          `Space id ${selectedId} is ambiguous across profiles`,
+          EGO_CODES.OPERATION_FAILED,
+        ),
+      };
+    }
+    if (matches.length === 1) {
+      const runtime = await this.#runtime(matches[0].id);
       runtime.store.reloadIfStale(0);
-      const live = runtime.store.byId(selectedId);
-      if (!live) break;
-      return { runtime, space: live };
+      const space = runtime.store.byId(selectedId);
+      if (space) return { runtime, space };
     }
     return {
       error: egoError(
@@ -717,7 +752,13 @@ export class EgoLinuxBridge {
     if (name !== undefined && typeof name !== "string") {
       throw typeError("claimTaskSpace name must be a string");
     }
-    for (const profile of listProfiles()) {
+    const profiles = listProfiles().filter((profile) =>
+      new SpaceStore(profile).byId(id),
+    );
+    if (profiles.length > 1) {
+      return egoError(`Space id ${id} is ambiguous across profiles`, EGO_CODES.OPERATION_FAILED);
+    }
+    for (const profile of profiles) {
       const store = new SpaceStore(profile);
       store.reloadIfStale(0);
       if (!store.byId(id)) continue;
@@ -844,6 +885,24 @@ export class EgoLinuxBridge {
   }
 
   async #snapshot(options) {
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      throw typeError("snapshot requires an options object");
+    }
+    const scope = options.scope ?? "full_page";
+    if (!["full_page", "only_within_viewport", "subtree"].includes(scope)) {
+      throw typeError("snapshot scope must be full_page, only_within_viewport, or subtree");
+    }
+    if (scope === "subtree") {
+      if (!Number.isInteger(options.root) || options.root <= 0) {
+        throw typeError("snapshot subtree requires a positive backend node id as root");
+      }
+    } else if (options.root !== undefined || options.frameId !== undefined) {
+      throw typeError("snapshot root and frameId are only valid with subtree scope");
+    }
+    if (options.frameId !== undefined &&
+        (typeof options.frameId !== "string" || !options.frameId)) {
+      throw typeError("snapshot frameId requires a non-empty string");
+    }
     const selected = await this.#resolveSelected();
     if (selected.error) {
       throw Object.assign(new Error(selected.error.error), {
@@ -870,9 +929,8 @@ export class EgoLinuxBridge {
         error_code: EGO_CODES.WEB_CONTENTS_UNAVAILABLE,
       });
     }
-    // Snapshotting is the natural checkpoint: remember what the active page
-    // keeps in localStorage so a restart can restore it.
-    await this.#captureStorage(
+    // Checkpoint cookies and active-page storage before returning a snapshot.
+    await this.#captureState(
       runtime,
       live,
       targets.filter((target) => target.targetId === targetId),
@@ -881,11 +939,10 @@ export class EgoLinuxBridge {
     try {
       const collected = await collectAccessibility(runtime.internalCdp, targetId);
       try {
-        const scope = options.scope || "full_page";
         const viewport = scope === "only_within_viewport";
         const result = buildSnapshot(
           collected,
-          { scope, root: options.root },
+          { scope, root: options.root, frameId: options.frameId },
           {
             ...options,
             filter: viewport,
@@ -909,7 +966,8 @@ export class EgoLinuxBridge {
       }
     } catch (error) {
       throw Object.assign(new Error(error?.message || "snapshot failed"), {
-        error_code: EGO_CODES.SNAPSHOT_FAILED,
+        error_code: error?.error_code === EGO_CODES.INVALID_ARGUMENT
+          ? EGO_CODES.INVALID_ARGUMENT : EGO_CODES.SNAPSHOT_FAILED,
         cause: error,
       });
     }
@@ -939,9 +997,22 @@ export class EgoLinuxBridge {
     };
     const selected = this.#selectedSpaceSync();
     if (!selected) {
-      sendError(EGO_CODES.TASK_SPACE_NOT_SELECTED);
+      if (this.#selectedId === null) {
+        sendError(EGO_CODES.TASK_SPACE_NOT_SELECTED);
+      } else {
+        // The SDK can send CDP immediately after useTaskSpace(), before an
+        // async binding has opened that profile's browser connection.
+        void this.#resolveSelected().then((resolved) => {
+          if (resolved.error) sendError(resolved.error.error_code);
+          else this.#forwardCdp(message, parsed, resolved, sendError);
+        }).catch(() => sendError(EGO_CODES.CDP_CHANNEL_UNAVAILABLE));
+      }
       return;
     }
+    this.#forwardCdp(message, parsed, selected, sendError);
+  }
+
+  #forwardCdp(message, parsed, selected, sendError) {
     if (selected.space.ownership !== "agent") {
       sendError(EGO_CODES.TASK_SPACE_USER_IN_CONTROL);
       return;
@@ -953,7 +1024,7 @@ export class EgoLinuxBridge {
     }
     let outgoing = message;
     if (!this.#unsafeCdp) {
-      const context = this.#selectedContextId();
+      const context = selected.space.contextId;
       const decision = this.#cdpDecision(parsed, context);
       if (decision.deny) {
         this.#denyCdp(parsed.id, parsed.method, decision.deny);
@@ -1010,10 +1081,13 @@ export class EgoLinuxBridge {
     // authoritative otherwise, and rewriting it would turn tabs the harness
     // considers unmanaged into consumed page labels.
     const revived = live.contextId !== space.contextId;
-    if (revived && current.tabs?.length > 0) {
+    const instanceKey = this.#instanceKey ?? this.instanceKey(this.#defaultProfileId);
+    const ledgerKey = ledgerInstanceKey(current.id);
+    const ledgerStale = ledgerKey !== null && ledgerKey !== `${HARNESS_INSTANCE_PREFIX}${instanceKey}`;
+    if ((revived || ledgerStale) && current.tabs?.length > 0) {
       adoptSpaceLedger({
         spaceId: current.id,
-        instanceKey: this.#instanceKey ?? this.instanceKey(runtime.profile.id),
+        instanceKey,
         tabs: current.tabs,
       });
     }
@@ -1140,7 +1214,7 @@ export class EgoLinuxBridge {
   #selectedSpaceSync() {
     if (this.#selectedId === null) return null;
     for (const runtime of this.#runtimes.values()) {
-      runtime.store.reloadIfStale();
+      runtime.store.reloadIfStale(0);
       const space = runtime.store.byId(this.#selectedId);
       if (space) return { runtime, space };
     }

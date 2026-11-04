@@ -10,16 +10,15 @@ object is the only thing the harness cannot supply itself. This package
 reverse-engineers that native surface on top of a stock Chromium, so
 `ego-browser` runs on Linux against a real, persistent, logged-in browser.
 
-No dependencies. Node 22+, any Chromium-based browser (`chromium`,
-`google-chrome`, `brave-browser`, …).
+Node 22+, npm, git, and a Chromium-based browser (`chromium`, `google-chrome`,
+`brave-browser`, …) are required for installation. The bridge has no runtime
+Node dependencies.
 
 ```bash
-# 1. build the open-source SDK bundle once
-cd ../ego-lite/package/ego-browser && npm ci && npm run build
-
-# 2. run an agent script on Linux
-cd ../ego-linux
-./bin/ego-browser nodejs <<'JS'
+git clone https://github.com/establishmyass/ego-linux.git
+cd ego-linux
+bash scripts/install.sh
+~/.local/bin/ego-browser nodejs <<'JS'
 const task = await taskSpace('demo')
 const page = task.page('p1')
 await page.goto('https://example.com')
@@ -115,24 +114,31 @@ Environment: `EGO_LINUX_HOME`, `EGO_LINUX_PROFILE`, `EGO_LINUX_CHROMIUM`,
 
 ### Installing for agents
 
-```bash
-ln -sf "$PWD/bin/ego-browser" ~/.local/bin/ego-browser                        # CLI on PATH
-ln -sfn "$PWD/skills/ego-browser-linux" ~/.agents/skills/ego-browser-linux    # agent skill
-```
+`scripts/install.sh` fetches and builds the pinned compatible ego-lite SDK,
+copies the bridge and bundle into `~/.local/share/ego-linux/runtime`, and links
+the CLI into `~/.local/bin`. It links the Linux skill into both
+`~/.agents/skills` and `~/.codex/skills`. Browser profiles remain outside the
+runtime directory, so rerunning the installer updates code without replacing
+profiles. The installer checks Node and Chromium before changing the runtime.
+It leaves existing non-symlink CLI and skill paths alone. Set
+`EGO_LINUX_SDK_OUT=/path/to/ego-browser/dist/out` to install an already-built
+SDK without downloading it. Set `EGO_LINUX_HOME` to change the data location.
+Run `ego-browser doctor` to see the installed SDK and its canonical API guide.
 
-`skills/ego-browser-linux/SKILL.md` is the agent-facing guide. Agents that
-discover `~/.agents/skills` (pi does, and the loader follows directory symlinks)
-read the repo copy directly, so there is only one version; the skill points at
-the canonical ego-browser API guide bundled in `dist/out/ego-browser/`. Any
-skill or agent that expects `ego-browser nodejs` works unchanged once the CLI
-symlink is in place.
+In Codex with restricted network access, browser commands need
+`exec_command` with `sandbox_permissions: "require_escalated"`: Chromium's
+host-loopback CDP endpoint and profile state are outside the workspace sandbox.
+A successful `doctor` checks paths only. Verify the connection with
+`ego-browser nodejs -e 'console.log("ego ready")'` through the normal approval
+flow, then use that permission mode for subsequent browser commands. See
+[Codex sandboxing](https://learn.chatgpt.com/docs/sandboxing).
 
 `nodejs --sdk-path` is the same contract the macOS launcher exposes, so the
 upstream real-browser E2E suite runs against this bridge:
 
 ```bash
 cd ../ego-lite/package/ego-browser
-EGO_BROWSER_REAL_E2E_CLI=../../ego-linux/bin/ego-browser \
+EGO_BROWSER_REAL_E2E_CLI=../../../ego-linux/bin/ego-browser \
 EGO_LINUX_HEADLESS=1 npm run e2e
 ```
 
@@ -142,14 +148,20 @@ EGO_LINUX_HEADLESS=1 npm run e2e
   current cookies at creation and again every time it opens a new tab, so a
   login the user made afterwards still reaches it. Cookies already inside the
   Space always win; nothing is copied back into the profile.
-- **Spaces survive a browser restart.** Every snapshot records the active tab's
-  localStorage and sessionStorage and `stop` records every tab's, plus the tab
-  URLs; when the next run reopens the Space, its tabs, active tab and storage
+- **Spaces survive a browser restart.** Every snapshot records the Space's
+  cookie jar and the active tab's localStorage and sessionStorage; `stop`
+  records every tab's storage, plus the tab URLs. Agent-created login cookies
+  are restored before the profile's current cookies are merged in. These
+  checkpoints are stored in owner-only `spaces.json` files and are not included
+  in public Space listings. When the next run reopens the Space, its tabs,
+  active tab and page storage
   come back through a bootstrap script that runs before the page's own scripts,
   so no reload is needed. localStorage is kept per origin, sessionStorage per
   tab; the snapshot is capped at 50 origins, 200 entries per origin and 4 KB per
   value. IndexedDB is not covered: dumping and replaying arbitrary structured
   clones is a different feature with a much worse size profile.
+  Changes after the last successful snapshot or `stop` checkpoint can be lost
+  if the browser crashes.
 - **Form state is in the snapshot.** Textboxes, comboboxes, sliders and
   checkboxes print `value=` / `checked=` metadata, so reading a filled form
   does not cost an extra `page.evaluate()`. Chromium masks password values.
@@ -177,10 +189,11 @@ EGO_LINUX_HEADLESS=1 npm run e2e
   the CLI points that at the Chromium instance instead, so
   `taskSpace("name")` in a later run resolves the same `p1` and its tab, while a
   browser restart starts a fresh ledger as it should.
-- **The Space registry survives concurrent writers.** Writes merge with the
-  on-disk file (foreign Spaces are adopted, ours win, deleted ids are
-  tombstoned) and ids are allocated against the on-disk allocator, so two
-  agents creating Spaces at the same moment keep both.
+- **The Space registry survives concurrent writers.** A shared allocator gives
+  Spaces unique ids across profiles, and a registry lock serializes writes.
+  Saves merge changed fields into the latest record, so a tab update does not
+  undo a handoff. Existing duplicate ids are reported rather than routed to
+  an arbitrary profile.
 - **Raw CDP is scoped to the selected Space.** Session commands must belong to
   it, `Target.createTarget` gets its browser context injected,
   `Target.getTargets` and target lifecycle events are filtered to it,
@@ -194,7 +207,8 @@ EGO_LINUX_HEADLESS=1 npm run e2e
 real-Chromium smoke test, and an integration suite covering cookie seeding and
 late sync, localStorage/sessionStorage capture and opt-in seeding, per-Space CDP
 scoping, Space restore after a browser restart, profile/Chrome-import handling,
-and user-control handoff/takeover (the browser-backed tests skip when Chromium
+public CLI dialog/popup/download flows, storage deletion through restart,
+and cross-process user-control handoff/takeover (the browser-backed tests skip when Chromium
 or the SDK bundle is missing). CI (`.github/workflows/ci.yml`) builds the SDK
 bundle from `citrolabs/ego-lite` and runs everything on Node 22 and 24.
 
@@ -230,11 +244,12 @@ Measured warm, headless, on Chromium 153 (the CLI round trip is extra):
 | 8 same-process iframes, 339 lines | ≈45 ms |
 | cross-origin OOPIF host | ≈13 ms |
 | page holding 2.8 MB of localStorage | ≈15 ms first, ≈5 ms after |
-| per-invocation fixed cost (`ego-browser -e 0`) | ≈65 ms |
-| cold run including Chromium launch | ≈0.5 s |
+| per-invocation fixed cost (`ego-browser -e 0`) | ≈61 ms p50 |
+| cold launch + navigation + snapshot | ≈386 ms p50 |
 
-Run `npm run bench` (add `-- --cold` to include a browser launch) to reproduce
-the table on this machine. The storage capture reads at most 200 entries per store and skips values over
+Run `npm run bench -- --cold` for an isolated 20-run p50/p95 baseline of warm
+invocation, a verified click workflow, and cold launch. The snapshot-shape rows
+above are separate profiling measurements. The storage capture reads at most 200 entries per store and skips values over
 4 KB **inside the page**, and repeats are throttled to once per 5 s per tab
 (`stop`/`sync` always capture), so a storage-heavy SPA cannot tax every
 snapshot. Every snapshot re-reads the accessibility tree from the live document — one
@@ -242,6 +257,12 @@ parallel fetch per frame, then owner and viewport lookups in parallel — so the
 is no cache to invalidate. A viewport snapshot additionally asks `DOMSnapshot`
 for layout bounds, and each snapshot folds the active tab's storage into the
 Space registry.
+
+`npm run compare` runs a separate scripted login → form → popup → download
+fixture against ego-linux and Playwright Core on the same installed Chromium.
+It uses fresh Node processes and isolated browser contexts, checks the saved
+download, and reports p50/p95 over 20 interleaved runs. It measures API
+workflow latency, not agent task success.
 
 ## Files
 

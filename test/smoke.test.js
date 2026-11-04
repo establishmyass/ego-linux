@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -98,6 +98,10 @@ test(
         const task = await taskSpace("reuse");
         const page = task.page("p1");
         await page.goto("http://127.0.0.1:${port}/", { timeout: 30000 });
+        await page.evaluate("localStorage.setItem('deleted', 'old')");
+        await page.snapshot();
+        await page.evaluate("localStorage.removeItem('deleted')");
+        await page.snapshot();
         console.log("FIRST " + (await page.url()));
         `,
       );
@@ -125,6 +129,9 @@ test(
         const task = await taskSpace("reuse");
         const page = task.page("p1");
         console.log("THIRD " + (await page.url()));
+        if (await page.evaluate("localStorage.getItem('deleted')") !== null) {
+          throw Error("deleted storage key returned after restart");
+        }
         await completeTaskSpace("reuse", { keep: false });
         `,
       );
@@ -144,12 +151,166 @@ test(
   },
 );
 
+test("public CLI handles a dialog, popup, and download", {
+  timeout: 180_000,
+  skip: !hasChromium || !sdkPath ? "needs Chromium and a built SDK bundle" : false,
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), "ego-linux-events-"));
+  const saved = join(home, "saved.txt");
+  const server = createServer((request, response) => {
+    if (request.url === "/download") {
+      response.writeHead(200, {
+        "content-type": "text/plain",
+        "content-disposition": 'attachment; filename="saved.txt"',
+      });
+      response.end("download works\n");
+    } else if (request.url === "/popup") {
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end("<h1>Popup works</h1>");
+    } else {
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end('<button id="dialog" onclick="document.title=prompt(\'Name?\')">Prompt</button><a id="popup" href="/popup" target="_blank">Popup</a><a id="download" href="/download">Download</a>');
+    }
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const output = await runCli(home, `
+      const task = await taskSpace("events");
+      const page = task.page("p1");
+      await page.goto(${JSON.stringify(base)});
+      const receipt = await page.click("#dialog");
+      if (receipt.dialog?.type !== "prompt") throw Error("prompt receipt missing");
+      await page.acceptDialog("Linux");
+      if (await page.title() !== "Linux") throw Error("prompt result missing");
+      const popupPromise = page.waitForEvent("popup", { timeout: 3000 });
+      await page.click("#popup");
+      const popup = await popupPromise;
+      if (!(await popup.url()).endsWith("/popup")) throw Error("popup URL missing");
+      const downloadPromise = page.waitForEvent("download", { timeout: 3000 });
+      await page.click("#download");
+      const download = await downloadPromise;
+      await download.saveAs(${JSON.stringify(saved)});
+      await task.finish({ keep: [] });
+      console.log("EVENTS_OK");
+    `);
+    assert.match(output, /EVENTS_OK/);
+    assert.equal(await readFile(saved, "utf8"), "download works\n");
+  } finally {
+    await new Promise((done) => server.close(done));
+    await runCli(home, "", "stop").catch(() => {});
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        await rm(home, { recursive: true, force: true });
+        break;
+      } catch {
+        await new Promise((done) => setTimeout(done, 200));
+      }
+    }
+  }
+});
+
+test("a running CLI observes a handoff from another process", {
+  timeout: 180_000,
+  skip: !hasChromium || !sdkPath ? "needs Chromium and a built SDK bundle" : false,
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), "ego-linux-handoff-"));
+  let release;
+  let markReady;
+  const ready = new Promise((resolveReady) => { markReady = resolveReady; });
+  const server = createServer((_request, response) => {
+    release = () => response.end("continue");
+    markReady();
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const gate = `http://127.0.0.1:${server.address().port}/`;
+  const running = runCli(home, `
+    const task = await taskSpace("handoff-race");
+    await fetch(${JSON.stringify(gate)});
+    await task.page("p1").snapshot();
+    console.log("UNEXPECTED_ACTION");
+  `);
+  try {
+    await Promise.race([
+      ready,
+      running.then(() => { throw Error("agent exited before reaching handoff gate"); }),
+    ]);
+    await runCli(home, "", ["handoff", "handoff-race"]);
+    release();
+    await assert.rejects(running, (error) => {
+      assert.match(error.message, /user has taken control/);
+      assert.doesNotMatch(error.message, /UNEXPECTED_ACTION/);
+      return true;
+    });
+    await runCli(home, "", ["takeover", "handoff-race"]);
+    await runCli(home, 'await completeTaskSpace("handoff-race", { keep: false })');
+  } finally {
+    release?.();
+    await running.catch(() => {});
+    await new Promise((done) => server.close(done));
+    await runCli(home, "", "stop").catch(() => {});
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        await rm(home, { recursive: true, force: true });
+        break;
+      } catch {
+        await new Promise((done) => setTimeout(done, 200));
+      }
+    }
+  }
+});
+
+test("two profiles keep distinct Space ids and pages across CLI runs", {
+  timeout: 180_000,
+  skip: !hasChromium || !sdkPath ? "needs Chromium and a built SDK bundle" : false,
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), "ego-linux-two-profiles-"));
+  try {
+    await runCli(home, "", ["create-profile", "Work"]);
+    const personal = await runCli(home, `
+      const task = await taskSpace("personal", { profileId: "Default" });
+      await task.page("p1").goto("data:text/html,<h1>Personal</h1>");
+      console.log("PERSONAL_ID " + task.spaceId);
+    `);
+    const work = await runCli(home, `
+      const task = await taskSpace("work", { profileId: "work" });
+      await task.page("p1").goto("data:text/html,<h1>Work</h1>");
+      console.log("WORK_ID " + task.spaceId);
+    `);
+    const personalId = Number(personal.match(/PERSONAL_ID (\d+)/)?.[1]);
+    const workId = Number(work.match(/WORK_ID (\d+)/)?.[1]);
+    assert.ok(Number.isSafeInteger(personalId) && Number.isSafeInteger(workId));
+    assert.notEqual(personalId, workId);
+
+    await runCli(home, "", ["stop", "Default"]);
+    await runCli(home, "", ["stop", "work"]);
+    for (const [id, heading] of [[personalId, "Personal"], [workId, "Work"]]) {
+      const resumed = await runCli(home, `
+        const task = await taskSpace(${id});
+        console.log(await task.page("p1").snapshot());
+      `);
+      assert.match(resumed, new RegExp(`heading "${heading}"`));
+    }
+  } finally {
+    await runCli(home, "", ["stop", "Default"]).catch(() => {});
+    await runCli(home, "", ["stop", "work"]).catch(() => {});
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        await rm(home, { recursive: true, force: true });
+        break;
+      } catch {
+        await new Promise((done) => setTimeout(done, 200));
+      }
+    }
+  }
+});
+
 function runCli(home, script, command = "nodejs") {
   return new Promise((resolvePromise, reject) => {
     const args =
       command === "nodejs"
         ? [resolve(HERE, "../src/cli.js"), "nodejs", "--sdk-path", sdkPath]
-        : [resolve(HERE, "../src/cli.js"), command];
+        : [resolve(HERE, "../src/cli.js"), ...(Array.isArray(command) ? command : [command])];
     const child = spawn(
       process.execPath,
       args,
