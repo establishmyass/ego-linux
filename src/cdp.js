@@ -19,6 +19,35 @@ export class CdpConnection {
     ws.addEventListener("error", () => this.#onClose());
   }
 
+  /** Chromium's private pipe uses NUL-delimited JSON on inherited descriptors. */
+  static fromPipe(readable, writable) {
+    const transport = new EventTarget();
+    let pending = Buffer.alloc(0);
+    transport.send = (message) => writable.write(`${message}\0`);
+    transport.close = () => {
+      readable.destroy();
+      writable.destroy();
+    };
+    const closed = () => transport.dispatchEvent(new Event("close"));
+    readable.on("close", closed);
+    readable.on("error", closed);
+    writable.on("error", closed);
+    readable.on("data", (chunk) => {
+      pending = Buffer.concat([pending, chunk]);
+      let end;
+      while ((end = pending.indexOf(0)) !== -1) {
+        const data = pending.subarray(0, end).toString("utf8");
+        pending = pending.subarray(end + 1);
+        transport.dispatchEvent(new MessageEvent("message", { data }));
+      }
+      if (pending.length > 32 * 1024 * 1024) {
+        transport.close();
+        closed();
+      }
+    });
+    return new CdpConnection(transport);
+  }
+
   static connect(url, { timeoutMs = 15000 } = {}) {
     return new Promise((resolve, reject) => {
       let ws;
@@ -72,6 +101,7 @@ export class CdpConnection {
    * hang an internal caller forever.
    */
   send(method, params = {}, sessionId, timeoutMs = DEFAULT_SEND_TIMEOUT_MS) {
+    if (this.closed) return Promise.reject(new Error("CDP connection closed"));
     const id = this.#nextId++;
     const payload = JSON.stringify({
       id,
@@ -102,7 +132,7 @@ export class CdpConnection {
   }
 
   close() {
-    this.closed = true;
+    this.#onClose();
     try {
       this.#ws.close();
     } catch {

@@ -29,6 +29,11 @@ JS
 The browser is launched detached and keeps running between invocations, so
 parallel agent processes share the same Spaces, logins and tabs.
 
+For browser-only containers with encrypted profiles and a restricted agent
+client, see [private browser services](deploy/private-browser/README.md).
+This opt-in mode keeps agents outside the containers and exposes browser
+actions over a Unix socket. It does not expose the local SDK or raw CDP.
+
 ## What was reverse-engineered
 
 The native contract is documented in
@@ -100,6 +105,7 @@ ego-browser takeover <name|id>           return a Space to the agent
 ego-browser sync                         push the profile's cookies into every Space
 ego-browser stop [profileId]             record tabs, then close the browser
 ego-browser doctor                       resolved browser, data dir, profiles
+ego-browser skill                        print the selected SDK's usage guide
 ```
 
 `handoff` / `takeover` are the Linux stand-in for ego lite's control UI: they
@@ -209,29 +215,23 @@ late sync, localStorage/sessionStorage capture and opt-in seeding, per-Space CDP
 scoping, Space restore after a browser restart, profile/Chrome-import handling,
 public CLI dialog/popup/download flows, storage deletion through restart,
 and cross-process user-control handoff/takeover (the browser-backed tests skip when Chromium
-or the SDK bundle is missing). CI (`.github/workflows/ci.yml`) builds the SDK
-bundle from `citrolabs/ego-lite` and runs everything on Node 22 and 24.
+or the SDK bundle is missing). CI uses the installer's SDK revision and runs
+the upstream pending-navigation test for evaluation and screenshots on both
+Node 22 and 24. [SDK revision](scripts/ego-lite-revision)
 
-Against the upstream suite on Chromium 153 / Node 26:
+On November 21, 2026, all 48 Linux tests passed on Node 22, 24 and 26 with
+headless Chromium 158. The unmodified upstream v2.2.1 suite passed **79 of 83**
+cases on Node 26.8.2, including PDF viewer downloads, iframe actions and
+pending-navigation recovery. Four cases failed. [Upstream release](https://github.com/citrolabs/ego-lite/releases/tag/v2.2.1)
 
-```text
-Passed: 66/69 (96%)   Failed: 3/69   Assertions: 1173
-```
-
-The three failures are environment-specific, not bridge defects:
-
-- **pointer and scroll helpers** — the fixture clamps its wheel point to the
-  viewport bottom, which on Linux font metrics lands on the nested
-  `#inner-scroll` container, so the wheel scrolls that container instead of the
-  page. A wheel at any other point scrolls the page correctly.
-- **Page Chromium PDF viewer download** — the case waits for
-  `cr-icon-button#save[iron-icon='cr:file-download']`, the toolbar markup of the
-  Chromium version ego lite bundles. Chrome 153's rebuilt PDF viewer no longer
-  has that element; the viewer itself is fully reachable (its Download button
-  appears in snapshots).
-- **Page keyboard interface** — `page.keyboard.paste()` in the harness is
-  macOS-only (`clipboard.ts` spawns JXA's NSPasteboard host and throws on other
-  platforms). Use `page.keyboard.insertText()` on Linux.
+- **Pointer and scroll helpers.** The fixture's wheel point landed inside
+  `#inner-scroll-content`. The nested container scrolled 300 px. Moving the
+  wheel over the page scrolled the document 300 px.
+- **Page load states** and **Page automation hooks.** These cases call
+  `egoAutomated.disable` and `egoAutomated.ping` from Ego's patched browser.
+  Stock Chromium reports both commands as unavailable.
+- **Page keyboard interface.** The upstream clipboard supports macOS and
+  Windows. On Linux, use `page.keyboard.insertText()` to enter plain text.
 
 ## Performance
 

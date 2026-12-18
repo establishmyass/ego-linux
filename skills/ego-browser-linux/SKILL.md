@@ -14,6 +14,33 @@ logins and Spaces persist between invocations. An invocation costs tens of
 milliseconds warm and sub-second cold (Chromium launch) — calling freely is
 cheap; waits are where rounds are lost.
 
+## Private browser service
+
+When the user assigns a private profile or `EGO_BROWSER_SERVICE_DIR` is set,
+use the restricted client. The local `nodejs` instructions below apply only
+to ordinary local profiles.
+
+```bash
+ego-browser remote --profile codex status
+ego-browser remote --profile codex navigate https://example.com
+ego-browser remote --profile codex snapshot
+ego-browser remote --profile codex click @1
+ego-browser remote --profile codex fill @2 'search text'
+ego-browser remote --profile codex press Enter
+```
+
+The operator supplies the socket directory or an explicit `--socket` path.
+Responses are JSON; snapshot `content` uses `ref=N`, addressed as `@N`.
+Take a new snapshot after an action; navigation may still be loading.
+`screenshot` returns a PNG as base64 in `data`. One page is available per
+service. Origins are configured by the operator.
+
+A locked, missing or denied service requires operator help. Keep private work
+on the assigned service: do not fall back to local `nodejs`, import cookies,
+open profile files, use Podman management, or change the service configuration.
+The service supports `status`, `navigate`, `snapshot`, `screenshot`, `click`,
+`fill`, and `press`; it provides no JavaScript, CDP, cookie, download or file APIs.
+
 ## Codex sandbox
 
 With restricted network access, run browser commands through `exec_command`
@@ -62,6 +89,40 @@ EOF
   Node.js — Page globals (`window`, `document`) live only inside
   `page.evaluate()`.
 
+## Batch into the round, not across rounds
+
+Spawn costs 70 ms warm; what a round really costs is the model turn around it.
+One invocation should finish everything that round needs — every URL, every
+action, the final observation — and print one compact result.
+
+Measured on three URLs:
+
+| Shape | Wall time | Model turns |
+| --- | --- | --- |
+| Three invocations | 2,167 ms | 3 |
+| One invocation, sequential `goto` | 1,823 ms | 1 |
+| One invocation, Node `fetch` + `Promise.all` | 193 ms | 1 |
+| One call, three concurrent processes, one Space each | 851 ms | 1 |
+| One invocation, three Pages in one Space | 2,018 ms | 1 |
+
+- No JavaScript needed: fetch every URL in the same script with Node `fetch`
+  and `Promise.all`; open no Page at all.
+- Cookies or same-origin rules needed, no UI: `page.fetch(url)` runs in the
+  Page session.
+- JavaScript needed: loop `goto()` on one Page inside one script, extract fields
+  with `page.evaluate()`, and print a compact JSON array — not one snapshot per
+  site.
+- `snapshot()` is for choosing an action target, not for harvesting text. When
+  a subtree is enough, pass `{ scope: "subtree", root: "@12" }`.
+- One Space per goal, resumed with `taskSpace(id)`. If `ego-browser spaces`
+  grows by more than one space per goal, the script is creating instead of
+  resuming.
+- Parallelism lives across processes, not across Pages: extra Pages in one
+  Space serialise (2,018 ms for three), while three concurrent
+  `ego-browser nodejs` invocations each holding their own Space finish in
+  851 ms. Use concurrency only when one goal genuinely needs several
+  independent sessions.
+
 ## Wait discipline — this is where time is spent
 
 Defaults are sized for slow pages; guessing against them costs the round.
@@ -94,10 +155,9 @@ Defaults are sized for slow pages; guessing against them costs the round.
 
 ## Read the API guide before round two
 
-`ego-browser doctor` prints `sdkBundle` and `apiGuide`. Read the guide at
-`apiGuide`, with `references/api.md` beside it, before anything past
-goto/click/fill; use `help("Page.goto")` inside a script for signatures without
-leaving the round. ego-browser is not Playwright: only the documented
+Run `ego-browser skill` to read the selected SDK's guide before using APIs
+beyond goto, click and fill. Use `help("Page.goto")` inside a script for
+signatures without leaving the round. ego-browser is not Playwright: only the documented
 TaskSpace/Page/mouse/keyboard APIs exist — `page.evaluate()` and `page.cdp()`
 are the escape hatches, not guessed methods.
 

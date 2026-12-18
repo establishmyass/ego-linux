@@ -1,0 +1,9 @@
+FROM docker.io/library/node:22-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY package.json /opt/ego/package.json
+COPY bin /opt/ego/bin
+COPY src /opt/ego/src
+ENV EGO_LINUX_HOME=/data EGO_LINUX_CHROMIUM=/usr/bin/chromium HOME=/data
+USER node
+ENTRYPOINT ["node", "/opt/ego/bin/ego-browser", "serve"]

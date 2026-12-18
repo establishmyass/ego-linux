@@ -9,7 +9,9 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const sdkOut = resolve(repo, "../ego-lite/package/ego-browser/dist/out");
+const sdkOut = process.env.EGO_BROWSER_SDK
+  ? dirname(resolve(process.env.EGO_BROWSER_SDK))
+  : resolve(repo, "../ego-lite/package/ego-browser/dist/out");
 const execFileAsync = promisify(execFile);
 
 test("installer gives a clean home a standalone CLI and SDK", {
@@ -42,6 +44,7 @@ test("installer gives a clean home a standalone CLI and SDK", {
     const doctor = JSON.parse(doctorText);
     assert.equal(doctor.sdkBundle, join(data, "runtime/sdk/index.js"));
     assert.equal(doctor.apiGuide, join(data, "runtime/sdk/ego-browser/SKILL.md"));
+    assert.equal(await run(cli, ["skill"]), readFileSync(doctor.apiGuide, "utf8"));
     const profileFile = join(data, "profiles/keep.txt");
     mkdirSync(dirname(profileFile), { recursive: true });
     writeFileSync(profileFile, "keep");

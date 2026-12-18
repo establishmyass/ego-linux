@@ -2,7 +2,6 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-sdk_revision=dca7003349c5f7132189ba00547cbbd7ff8e597e
 root=${EGO_LINUX_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ego-linux}
 mkdir -p "$root" "$HOME/.local/bin" "$HOME/.agents/skills" "$HOME/.codex/skills"
 root=$(cd "$root" && pwd)
@@ -39,6 +38,7 @@ else
   command -v git >/dev/null || { echo 'git is required to fetch ego-lite' >&2; exit 1; }
   command -v npm >/dev/null || { echo 'npm is required to build ego-lite' >&2; exit 1; }
   source_dir=$(mktemp -d "$root/.source.XXXXXX")
+  read -r sdk_revision < "$repo/scripts/ego-lite-revision"
   git clone --quiet https://github.com/citrolabs/ego-lite.git "$source_dir"
   git -C "$source_dir" checkout --quiet "$sdk_revision"
   (cd "$source_dir/package/ego-browser" && npm ci --no-audit --no-fund && npm run build)

@@ -238,7 +238,8 @@ test("a running CLI observes a handoff from another process", {
     await runCli(home, "", ["handoff", "handoff-race"]);
     release();
     await assert.rejects(running, (error) => {
-      assert.match(error.message, /user has taken control/);
+      assert.match(error.message, /browser commands are paused/);
+      assert.match(error.message, /takeOverTaskSpace\(spaceId\)/);
       assert.doesNotMatch(error.message, /UNEXPECTED_ACTION/);
       return true;
     });

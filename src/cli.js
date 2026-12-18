@@ -8,7 +8,7 @@
  * JavaScript heredoc on stdin. Extras for humans: profiles, import-chrome,
  * stop, doctor.
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -48,6 +48,11 @@ Usage:
   ego-browser sync [--profile <id>]        push profile cookies into every space
   ego-browser stop [profileId]             record tabs and close the browser
   ego-browser doctor                       show resolved paths and browsers
+  ego-browser skill                        print the selected SDK's usage guide
+  ego-browser remote --profile <id> <action> [args]
+                                            restricted browser service client
+  ego-browser serve --profile <id> --socket <path> --origins <origin,...>
+                                            trusted container entrypoint
 
 Environment:
   EGO_LINUX_HOME        data dir (default ~/.local/share/ego-linux)
@@ -58,6 +63,7 @@ Environment:
   EGO_LINUX_PERMISSIONS     permission policy, e.g. deny or grant:geolocation
   EGO_LINUX_UNSAFE_CDP=1    disable the per-Space CDP policy (debugging)
   EGO_BROWSER_SDK           default SDK bundle path
+  EGO_BROWSER_SERVICE_DIR   private service sockets (default /run/ego-browser)
 `;
 
 async function main(argv) {
@@ -76,6 +82,14 @@ async function main(argv) {
   if (command === "sync") return runSync(rest);
   if (command === "stop") return runStop(rest);
   if (command === "doctor") return runDoctor();
+  if (command === "skill") {
+    process.stdout.write(readFileSync(sdkGuidePath(resolveSdkPath())));
+    return 0;
+  }
+  if (command === "remote" || command === "serve") {
+    const { runPrivateCli } = await import("./browser-service.js");
+    return runPrivateCli(command, rest);
+  }
   if (command.startsWith("--")) return runNodejs(argv);
   process.stderr.write(`Unknown command: ${command}\n\n${HELP}`);
   return 2;
@@ -194,6 +208,10 @@ function resolveSdkPath(explicit) {
   );
 }
 
+function sdkGuidePath(bundle) {
+  return join(dirname(bundle), "ego-browser", "SKILL.md");
+}
+
 function printProfiles() {
   const profiles = listProfiles().map(({ id, name, isDefault }) => ({
     id,
@@ -291,7 +309,7 @@ async function runDoctor() {
   let apiGuide = null;
   try {
     sdkBundle = resolveSdkPath(undefined);
-    apiGuide = resolve(dirname(sdkBundle), "ego-browser", "SKILL.md");
+    apiGuide = sdkGuidePath(sdkBundle);
   } catch (error) {
     sdkBundle = `not found: ${error.message}`;
   }

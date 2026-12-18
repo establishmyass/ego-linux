@@ -19,10 +19,13 @@ jobs:
       EGO_BROWSER_SDK: ${{ github.workspace }}/.ego-lite/package/ego-browser/dist/out/index.js
     steps:
       - uses: actions/checkout@v4
+      - name: Read the installer's SDK revision
+        run: echo "EGO_LITE_REVISION=$(cat scripts/ego-lite-revision)" >> "$GITHUB_ENV"
       - name: Fetch the ego-browser SDK sources
         uses: actions/checkout@v4
         with:
           repository: citrolabs/ego-lite
+          ref: ${{ env.EGO_LITE_REVISION }}
           path: .ego-lite
       - uses: actions/setup-node@v4
         with:
@@ -32,7 +35,18 @@ jobs:
           cd .ego-lite/package/ego-browser
           npm ci --no-audit --no-fund
           npm run build
+          test -s "$EGO_BROWSER_SDK"
       - name: Report the browser
         run: google-chrome --version || chromium --version || echo "no Chromium; browser tests will skip"
       - name: Tests
         run: node --test test/*.test.js
+      - name: Upstream pending-navigation recovery
+        working-directory: .ego-lite/package/ego-browser
+        env:
+          EGO_BROWSER_REAL_E2E_CLI: ${{ github.workspace }}/bin/ego-browser
+          EGO_BROWSER_REAL_E2E_ONLY: 'Page pending navigation: evaluate and screenshot'
+          EGO_BROWSER_REUSE_BUILD: '1'
+          EGO_LINUX_HOME: ${{ runner.temp }}/ego-linux-e2e
+        run: |
+          trap '"$EGO_BROWSER_REAL_E2E_CLI" stop' EXIT
+          npm run e2e

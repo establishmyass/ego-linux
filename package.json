@@ -12,6 +12,8 @@
   "files": [
     "bin",
     "src",
+    "deploy/private-browser",
+    "scripts/private-profile.sh",
     "README.md"
   ],
   "scripts": {
