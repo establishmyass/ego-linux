@@ -389,6 +389,39 @@ test(
         assert.ok(synced.every((entry) => typeof entry.added === "number"));
       });
 
+      await t.test("the agent cannot end a Space the user controls", async () => {
+        const { ego } = relaunched;
+        const task = await ego.createTaskSpace("user-login");
+        ego.useTaskSpace(task.id);
+        const tab = await ego.createTab(`${base}/half-typed-login`);
+        const conn = new InternalCdp(
+          (await ensureBrowser(profileId, { headless: true })).internal,
+        );
+        const isOpen = async () => {
+          const { targetInfos } = await conn.send("Target.getTargets");
+          return targetInfos.some((info) => info.targetId === tab.targetId);
+        };
+        const ownership = async () =>
+          (await relaunched.listSpaces()).find((space) => space.id === task.id)?.ownership;
+
+        await ego.handOffTaskSpace();
+        for (const end of ["closeTaskSpace", "completeTaskSpace"]) {
+          const refused = await ego[end]();
+          assert.equal(refused.error_code, "EGO_TASK_SPACE_USER_IN_CONTROL", end);
+        }
+        assert.equal(await isOpen(), true, "the user's tab is still open");
+        assert.equal(await ownership(), "agentDelegatedToUser");
+
+        // A completed Space belongs to the user until the agent claims it.
+        await ego.takeOverTaskSpace();
+        assert.match(await ego.completeTaskSpace(), /completed/);
+        assert.equal((await ego.closeTaskSpace()).error_code, "EGO_TASK_SPACE_USER_IN_CONTROL");
+        assert.equal(await isOpen(), true, "a completed Space keeps its tabs");
+        await ego.claimTaskSpace(task.id);
+        assert.match(await ego.closeTaskSpace(), /closed/);
+        assert.equal(await isOpen(), false);
+      });
+
       await t.test("raw CDP stays inside the selected Space", async () => {
         const [task] = await relaunched.listSpaces();
         const other = await relaunched.ego.createTaskSpace("parity-other");

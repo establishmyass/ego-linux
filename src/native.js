@@ -781,6 +781,7 @@ export class EgoLinuxBridge {
   }
 
   async #closeTaskSpace(runtime, space) {
+    if (space.ownership !== "agent") return controlError();
     await closeSpace(runtime.internalCdp, runtime.store, space);
     this.#activeTargets.delete(space.id);
     if (this.#selectedId === space.id) this.#selectedId = null;
@@ -788,6 +789,7 @@ export class EgoLinuxBridge {
   }
 
   async #completeTaskSpace(runtime, space) {
+    if (space.ownership !== "agent") return controlError();
     runtime.store.update(space.id, { ownership: "user" });
     await runtime.store.save();
     return `${space.id} task space completed.`;
