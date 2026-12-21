@@ -130,7 +130,7 @@ async function runNodejs(args) {
   // The harness scopes its page ledger to a browser instance derived from
   // process.ppid, which assumes macOS's long-lived launcher. Point that at the
   // Chromium instance instead: a reused Space keeps its page labels while the
-  // browser lives and starts fresh when the browser restarts.
+  // browser lives, and the bridge carries them over when it restarts.
   const profile = resolveProfile(flags.profile);
   const instanceKey = bridge.instanceKey(flags.profile);
   if (instanceKey) {

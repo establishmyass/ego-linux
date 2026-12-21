@@ -154,7 +154,7 @@ export function resolveProfile(profileId) {
  * Identity of the running browser instance, taken from its DevTools endpoint.
  * The harness scopes its page ledger to a browser instance; on macOS the
  * launcher's pid plays that role, here the Chromium instance does, so a reused
- * Space keeps its page labels while that browser lives and resets on restart.
+ * Space keeps its page labels; ledger.js carries them across a restart.
  */
 /** Instance id carried by a `/devtools/browser/<uuid>` WebSocket URL. */
 export function instanceKeyFromUrl(url) {

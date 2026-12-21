@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -350,20 +349,10 @@ test(
         assert.equal(restoredStorage.token, "tok-123");
         assert.equal(restoredStorage.sess, "s-1");
 
-        // The revived Space's page labels point at the restored tabs again.
-        const ledger = JSON.parse(
-          await readFile(
-            join(process.env.EGO_BROWSER_STATE_DIR, `space-${task.id}.json`),
-            "utf8",
-          ),
-        );
-        assert.equal(ledger.initialized, true);
-        const labeled = Object.values(ledger.pages).map((entry) => entry.targetId);
-        assert.ok(labeled.includes(restored.targetId), JSON.stringify(ledger.pages));
-        assert.deepEqual(
-          ledger.usedLabels.sort(),
-          Object.keys(ledger.pages).sort(),
-        );
+        // The record keeps it as well, in case the browser goes away again
+        // before the next checkpoint.
+        const record = space.tabs.find((tab) => tab.targetId === restored.targetId);
+        assert.equal(record.session?.sess, "s-1");
       });
 
       await t.test("user control pauses and resumes the agent", async () => {

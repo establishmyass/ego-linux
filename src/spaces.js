@@ -19,6 +19,8 @@ import { readProfileCookies } from "./chromium.js";
 
 const MAX_RESTORED_TABS = 25;
 const RELOAD_TTL_MS = 1000;
+// Restarts a page ledger may lag behind its Space (see ledger.js).
+const MAX_FORMER_IDS = 8;
 // Space storage snapshots land in spaces.json, so each level is capped.
 export const MAX_STORAGE_ORIGINS = 50;
 export const MAX_STORAGE_ENTRIES = 200;
@@ -120,19 +122,21 @@ export class SpaceStore {
   recordTabs(id, targets) {
     const space = this.#state.spaces.find((entry) => entry.id === Number(id));
     if (!space) return;
-    const previousSession = new Map(
-      (space.tabs || []).map((tab) => [tab.targetId, tab.session]),
-    );
+    const known = new Map((space.tabs || []).map((tab) => [tab.targetId, tab]));
     const tabs = targets
       .filter((target) => typeof target?.url === "string" && target.url.length > 0)
-      .map((target) => ({
-        targetId: target.targetId,
-        url: target.url,
-        title: target.title || "",
-        ...(previousSession.get(target.targetId)
-          ? { session: previousSession.get(target.targetId) }
-          : {}),
-      }));
+      .map((target) => {
+        // Browser targets have neither field; a tab that was just restored
+        // brings its own.
+        const { formerIds, session } = known.get(target.targetId) ?? target;
+        return {
+          targetId: target.targetId,
+          url: target.url,
+          title: target.title || "",
+          ...(formerIds ? { formerIds } : {}),
+          ...(session ? { session } : {}),
+        };
+      });
     const previous = JSON.stringify(space.tabs || []);
     if (previous === JSON.stringify(tabs)) return;
     space.tabs = tabs;
@@ -518,6 +522,7 @@ async function restoreTabs(internalCdp, contextId, space) {
         targetId,
         url: tab.url,
         title: tab.title || "",
+        formerIds: [tab.targetId, ...(tab.formerIds || [])].slice(0, MAX_FORMER_IDS),
         ...(session ? { session } : {}),
       });
       if (tab.targetId === previousActive) activeTargetId = targetId;
@@ -542,6 +547,12 @@ async function restoreTabs(internalCdp, contextId, space) {
     });
     activeTargetId = targetId;
     tabs.push({ targetId, url: "about:blank", title: "" });
+  }
+  if (activeTargetId) {
+    // Each new tab opened in front of the one before it.
+    await internalCdp
+      .send("Target.activateTarget", { targetId: activeTargetId })
+      .catch(() => {});
   }
   return { activeTargetId: activeTargetId ?? null, tabs };
 }

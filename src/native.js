@@ -33,7 +33,7 @@ import {
   filterableFrames,
   isFastProbe,
 } from "./snapshot.js";
-import { adoptSpaceLedger, HARNESS_INSTANCE_PREFIX, ledgerInstanceKey } from "./ledger.js";
+import { carryLedger } from "./ledger.js";
 import {
   applyPermissionPolicy,
   closeSpace,
@@ -212,6 +212,9 @@ export class EgoLinuxBridge {
         }
       }
       const runtime = await this.#runtime(this.#defaultProfileId);
+      // The harness reads its browser-instance id once per process, so page
+      // labels stay under this one even if the browser is relaunched meanwhile.
+      this.#instanceKey ??= this.instanceKey(this.#defaultProfileId);
       for (const space of runtime.store.list()) {
         if (space.activeTargetId) {
           this.#activeTargets.set(space.id, space.activeTargetId);
@@ -879,11 +882,14 @@ export class EgoLinuxBridge {
   }
 
   #activeTarget(space, targets) {
-    const remembered = this.#activeTargets.get(space.id) || space.activeTargetId;
-    if (remembered && targets.some((target) => target.targetId === remembered)) {
-      return remembered;
-    }
-    return targets[0]?.targetId || null;
+    // After a restart this process may still remember the tab's former id; the
+    // Space record then has the current one.
+    const isOpen = (id) => targets.some((target) => target.targetId === id);
+    return (
+      [this.#activeTargets.get(space.id), space.activeTargetId].find(isOpen) ??
+      targets[0]?.targetId ??
+      null
+    );
   }
 
   async #snapshot(options) {
@@ -1078,21 +1084,14 @@ export class EgoLinuxBridge {
         permissions: this.#permissionPolicy.raw,
       });
     }
-    // Point the harness page labels at this Space's tabs only when the browser
-    // context was actually rebuilt (a restart): the harness's own ledger is
-    // authoritative otherwise, and rewriting it would turn tabs the harness
-    // considers unmanaged into consumed page labels.
-    const revived = live.contextId !== space.contextId;
-    const instanceKey = this.#instanceKey ?? this.instanceKey(this.#defaultProfileId);
-    const ledgerKey = ledgerInstanceKey(current.id);
-    const ledgerStale = ledgerKey !== null && ledgerKey !== `${HARNESS_INSTANCE_PREFIX}${instanceKey}`;
-    if ((revived || ledgerStale) && current.tabs?.length > 0) {
-      adoptSpaceLedger({
-        spaceId: current.id,
-        instanceKey,
-        tabs: current.tabs,
-      });
-    }
+    // Register a revived Space before moving its page labels: a crash in
+    // between must not leave them on tabs the registry never recorded.
+    if (live.contextId !== space.contextId) await runtime.store.save();
+    carryLedger({
+      spaceId: current.id,
+      instanceKey: this.#instanceKey ?? this.instanceKey(this.#defaultProfileId),
+      tabs: current.tabs,
+    });
     return current;
   }
 

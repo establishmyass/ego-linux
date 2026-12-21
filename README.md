@@ -180,15 +180,14 @@ EGO_LINUX_HEADLESS=1 npm run e2e
   Detecting a prompt (or a manual takeover) is not possible over CDP at all —
   that is what `handoff`/`takeover` and this policy are for.
 - **A Space revives into the harness unchanged.** After a browser restart the
-  restored tabs are written back into the harness page ledger, so
-  `taskSpace(name).page('p1')` still resolves instead of failing with "page
-  label not found". The ledger lives under `<data dir>/harness-state/<profile>`
+  harness page ledger is translated to the restored tabs' new target ids, so
+  every label still names the same tab and tabs the user opened stay the user's
+  when a task finishes. The ledger lives under `<data dir>/harness-state/<profile>`
   so two profiles cannot collide on `space-<id>.json`.
 - **Page labels survive CLI runs.** The harness scopes its page ledger to a
   browser instance derived from `process.ppid` (macOS's long-lived launcher);
   the CLI points that at the Chromium instance instead, so
-  `taskSpace("name")` in a later run resolves the same `p1` and its tab, while a
-  browser restart starts a fresh ledger as it should.
+  `taskSpace("name")` in a later run resolves the same `p1` and its tab.
 - **The Space registry survives concurrent writers.** A shared allocator gives
   Spaces unique ids across profiles, and a registry lock serializes writes.
   Saves merge changed fields into the latest record, so a tab update does not
