@@ -602,16 +602,6 @@ async function visibleBackendIds(internalCdp, sessionId) {
       { computedStyles: [], includeDOMRects: true },
       sessionId,
     );
-    const { result } = await internalCdp.send(
-      "Runtime.evaluate",
-      {
-        expression: "({x:scrollX,y:scrollY,w:innerWidth,h:innerHeight})",
-        returnByValue: true,
-      },
-      sessionId,
-    );
-    const view = result?.value;
-    if (!view) return null;
     const visible = new Set();
     for (const document of documents) {
       const { nodes, layout } = document || {};
@@ -619,18 +609,27 @@ async function visibleBackendIds(internalCdp, sessionId) {
         continue;
       }
       const { bounds, nodeIndex } = layout;
-      for (let index = 0; index < nodeIndex.length; index += 1) {
-        // Chromium serializes `bounds` as one [x, y, w, h] per nodeIndex entry.
-        const bounds4 = Array.isArray(bounds[index])
+      // Chromium serializes `bounds` as one [x, y, w, h] per nodeIndex entry.
+      const boundsAt = (index) =>
+        Array.isArray(bounds[index])
           ? bounds[index]
           : bounds.slice(index * 4, index * 4 + 4);
-        const [x, y, width, height] = bounds4;
+      // Bounds are in screen pixels, so the viewport has to come from the same
+      // snapshot: node 0 is the document and its box is the viewport. Sizes the
+      // page reports are CSS pixels, off by the screen scale and browser zoom,
+      // and devicePixelRatio cannot convert them: it follows emulated scales,
+      // which these bounds ignore.
+      const [, , viewWidth, viewHeight] = boundsAt(nodeIndex.indexOf(0));
+      const viewX = document.scrollOffsetX ?? 0;
+      const viewY = document.scrollOffsetY ?? 0;
+      for (let index = 0; index < nodeIndex.length; index += 1) {
+        const [x, y, width, height] = boundsAt(index);
         if (!(width > 0 && height > 0)) continue;
         if (
-          x < view.x + view.w &&
-          x + width > view.x &&
-          y < view.y + view.h &&
-          y + height > view.y
+          x < viewX + viewWidth &&
+          x + width > viewX &&
+          y < viewY + viewHeight &&
+          y + height > viewY
         ) {
           const backendNodeId = nodes.backendNodeId[nodeIndex[index]];
           if (backendNodeId) visible.add(backendNodeId);

@@ -82,7 +82,8 @@ Rules derived from the harness parsers (`snapshot-result.ts`,
   self-healing.
 - `scope: "only_within_viewport"` filters nodes whose `DOMSnapshot` layout
   bounds do not intersect the viewport (offscreen iframes take their whole
-  subtree with them); `"subtree"` re-renders from one `backendNodeId`; and a
+  subtree with them). The viewport is read from the same snapshot, so screen
+  scale, browser zoom and emulation do not shift it; `"subtree"` re-renders from one `backendNodeId`; and a
   tiny `maxResultLength` short-circuits so the user-control probe stays cheap.
 
 ## CLI
